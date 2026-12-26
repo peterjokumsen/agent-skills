@@ -1,0 +1,80 @@
+"""Offline regression checks for the CI-to-release trust boundary."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = (ROOT / ".github/workflows/release.yml").read_text()
+CI = (ROOT / ".github/workflows/ci.yml").read_text()
+SHA = "a" * 40
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_only_completed_main_ci_triggers_release(self):
+        trigger = WORKFLOW.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(trigger, "  workflow_run:\n    workflows: [ci]\n"
+                                  "    types: [completed]\n    branches: [main]")
+        self.assertNotIn("workflow_call:", CI)
+        self.assertNotIn("uses: ./.github/workflows/ci.yml", WORKFLOW)
+
+    def test_trusted_ci_event_required(self):
+        gate = WORKFLOW.split("    if: >-\n", 1)[1].split("\n    runs-on:", 1)[0]
+        for condition in (
+            "github.repository == 'peterjokumsen/agent-skills'",
+            "github.event.workflow_run.conclusion == 'success'",
+            "github.event.workflow_run.head_branch == 'main'",
+            "github.event.workflow_run.head_repository.id == github.event.repository.id",
+            "(github.event.workflow_run.event == 'push' ||",
+            "github.event.workflow_run.event == 'workflow_dispatch')",
+        ):
+            with self.subTest(condition=condition):
+                self.assertIn(condition, gate)
+        self.assertIn("VALIDATED_SHA: ${{ github.event.workflow_run.head_sha }}", WORKFLOW)
+        self.assertNotIn("$GITHUB_SHA", WORKFLOW)
+        self.assertIn("if: steps.candidate.outputs.current == 'true'", WORKFLOW)
+        self.assertNotIn("actions/checkout", WORKFLOW)
+        self.assertNotIn("actions/download-artifact", WORKFLOW)
+
+    def run_candidate_guard(self, validated, head, gh_exit=0):
+        match = re.search(r"^        run: \|\n((?:^          .*\n)+)", WORKFLOW, re.M)
+        self.assertIsNotNone(match, "Candidate guard is missing")
+        script = textwrap.dedent(match.group(1))
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            gh = folder / "gh"
+            gh.write_text('#!/bin/sh\n[ "$FAKE_GH_EXIT" = 0 ] || exit "$FAKE_GH_EXIT"\n'
+                          'printf "%s\\n" "$FAKE_HEAD_SHA"\n')
+            gh.chmod(0o755)
+            output = folder / "output"
+            env = dict(os.environ, PATH=temp + os.pathsep + os.environ["PATH"],
+                       VALIDATED_SHA=validated, FAKE_HEAD_SHA=head,
+                       FAKE_GH_EXIT=str(gh_exit), GITHUB_OUTPUT=str(output),
+                       GITHUB_REPOSITORY="peterjokumsen/agent-skills")
+            result = subprocess.run(["bash", "-c", script], env=env,
+                                    capture_output=True, text=True, timeout=5)
+            return result.returncode, output.read_text() if output.exists() else ""
+
+    def test_matching_commit_allows_release(self):
+        self.assertEqual(self.run_candidate_guard(SHA, SHA), (0, "current=true\n"))
+
+    def test_stale_commit_skips_release(self):
+        self.assertEqual(self.run_candidate_guard(SHA, "b" * 40),
+                         (0, "current=false\n"))
+
+    def test_missing_or_invalid_commit_fails_closed(self):
+        for invalid in ("", "not-a-sha"):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.run_candidate_guard(invalid, SHA), (1, ""))
+
+    def test_api_failure_does_not_authorize_release(self):
+        code, output = self.run_candidate_guard(SHA, SHA, gh_exit=2)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(output, "")
+
+
+if __name__ == "__main__":
+    unittest.main()
