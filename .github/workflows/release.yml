@@ -1,12 +1,13 @@
 name: release
 
 on:
-  push:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
     branches: [main]
-  workflow_dispatch:
 
-# The ordinary PR CI workflow stays read-only. Write permissions apply
-# only to the release job, after the exact workflow candidate has passed CI.
+# CI is read-only. Grant write permissions only to the release job after
+# verifying a successful trusted CI run; never consume PR code or artifacts.
 permissions:
   contents: read
 
@@ -15,16 +16,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  validate:
-    if: github.ref == 'refs/heads/main' && github.repository == 'peterjokumsen/agent-skills'
-    uses: ./.github/workflows/ci.yml
-    permissions:
-      contents: read
-
   release:
     name: Prepare or publish release
-    needs: validate
-    if: github.ref == 'refs/heads/main' && github.repository == 'peterjokumsen/agent-skills'
+    if: >-
+      github.repository == 'peterjokumsen/agent-skills' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      (github.event.workflow_run.event == 'push' ||
+       github.event.workflow_run.event == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -32,16 +32,21 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - name: Check validated candidate is still main
+      - name: Check CI candidate is still main
         id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
+          VALIDATED_SHA: ${{ github.event.workflow_run.head_sha }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ ! "$VALIDATED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Missing or invalid CI candidate SHA."
+            exit 1
+          fi
           head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
-          if [[ "$head" != "$GITHUB_SHA" ]]; then
-            echo "::notice::Main advanced; a newer workflow must validate it before release."
+          if [[ "$head" != "$VALIDATED_SHA" ]]; then
+            echo "::notice::Main advanced; a newer successful CI run must authorize release."
             echo "current=false" >> "$GITHUB_OUTPUT"
           else
             echo "current=true" >> "$GITHUB_OUTPUT"

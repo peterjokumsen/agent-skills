@@ -77,7 +77,7 @@ No required check names means observed status only, not verified policy success.
 
 ## Releases
 
-[Release Please](https://github.com/googleapis/release-please-action) prepares version bumps and changelog entries from Conventional Commits. A human reviews and merges the release PR; the release workflow validates the merged candidate before publication. See [the release process](docs/releases.md) for setup, permissions and recovery.
+[Release Please](https://github.com/googleapis/release-please-action) prepares version bumps and changelog entries from Conventional Commits. A human reviews and merges the release PR; successful CI on `main` triggers the release workflow without repeating tests; publication is gated on that CI run's validated commit still being current. See [the release process](docs/releases.md) for setup, permissions and recovery.
 
 ## Development
 

@@ -11,13 +11,13 @@ The repository is one semantic-versioned package, so both companion skills are r
 ## Normal lifecycle
 
 - Merge ordinary issue-scoped PRs using Conventional Commits: `fix:` for patches, `feat:` for minor releases, and `!` or a `BREAKING CHANGE:` footer for major releases. Preserve those messages when squash merging.
-- The release workflow runs on main pushes (also manually dispatchable on main). It runs the same offline CI suite before the privileged Release Please job. If main advances before release automation starts, the stale run skips publication.
+- CI runs once for each push to `main` (or a manual CI dispatch on `main`). Its completion triggers the separate release workflow using `workflow_run`. Only a successful push or manual CI run from this repository's `main` can execute the privileged release job; failed, cancelled, fork and PR runs cannot release. The job compares the triggering run's `head_sha` to the live main head, not the release workflow's own SHA. If main has advanced, the stale run skips publication. No CI tests are repeated in CD and no untrusted code, caches or artifacts are consumed.
 - Release Please opens/updates a dedicated release PR with the proposed version and changelog. Review the changes, ensure the release PR has passed CI, then merge it manually.
-- The next successful main release workflow creates the tag and GitHub Release for the merged release PR (e.g. `v1.0.0`). GitHub hosts source archives; no separate registry or paid deployment service is needed.
+- The next successful main CI run triggers the release workflow, which creates the tag and GitHub Release for the merged release PR (e.g. `v1.0.0`). GitHub hosts source archives; no separate registry or paid deployment service is needed.
 - Users can install an explicit tag as documented in README. A full commit SHA provides immutable pinning.
 
 ## Recovery
 
-If the workflow fails, inspect the validation and release logs, check whether a release PR/tag already exists, and correct the underlying issue through a PR or authorized settings change. Re-run the release workflow from the latest main after CI passes. Do not force-update tags, bypass validation, approve your own automation or manually publish a release just to clear a failed run.
+If the workflow fails, inspect the validation and release logs, check whether a release PR/tag already exists, and correct the underlying issue through a PR or authorized settings change. For recovery, rerun or manually dispatch CI on the latest `main`; successful completion triggers CD again. There is no independent CD dispatch that bypasses CI. Do not force-update tags, bypass validation, approve your own automation or manually publish a release just to clear a failed run.
 
-A release PR, release tag, and actual publication are separate states. The release workflow is intentionally not executed on ordinary feature PRs. First-release verification must occur on main after the owner enables the settings and merges the reviewed release PR.
+A release PR, release tag, and actual publication are separate states. The release workflow file must be present on the default branch before GitHub can trigger it; ordinary feature PRs validate the configuration and cannot execute the privileged release job. First-release verification must occur on main after the owner enables the settings and merges the reviewed release PR.
