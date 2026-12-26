@@ -13,12 +13,49 @@ Reusable, repository-aware AI agent skills following the [Agent Skills format](h
 
 ## Install
 
-Clone this repository and copy each desired folder from `skills/` into your agent's supported skill directory, keeping the directory name and all bundled files intact. Consult your agent's installation documentation for the directory or import mechanism specific to that client. Install both skills for the complete create-and-monitor workflow. Pin a reviewed commit or release for reproducible installations.
+### Global installation
+
+Use the [Skills CLI](https://github.com/vercel-labs/skills) (requires Node.js 22.20 or later):
+
+```sh
+npx skills add peterjokumsen/agent-skills -g -a codex
+```
+
+Select both skills for the complete create-and-monitor workflow. The `-g` flag installs for your user across projects. For other coding agents, omit `-a codex` and select your agents interactively.
+
+### Manage installed skills
+
+```sh
+npx skills list -g
+npx skills check -g
+npx skills update -g create-pr monitor-pr
+npx skills remove -g -a codex create-pr monitor-pr
+```
+
+The last command removes these skills from Codex; omit the agent option to select other agents. Review update and removal prompts before confirming.
+
+### Install a specific version
+
+Both skills share a repository-wide [Semantic Versioning](https://semver.org/) version. Choose a published tag from [GitHub Releases](https://github.com/peterjokumsen/agent-skills/releases). For example, once the first release is published:
+
+```sh
+npx skills add peterjokumsen/agent-skills@v1.0.0 -g -a codex
+```
+
+Re-run the install with a newer tag to upgrade a pinned installation. You can also pin a full commit SHA for reproducibility. An unversioned install follows the default branch.
+
+### Manual installation
+
+Clone the repository (optionally check out a reviewed tag or commit) and copy the desired complete skill folders into your agent's documented user skill directory. For example, for Codex on Linux/macOS:
 
 ```sh
 git clone https://github.com/peterjokumsen/agent-skills.git
 cd agent-skills
+mkdir -p "$HOME/.agents/skills"
+cp -a skills/create-pr skills/monitor-pr "$HOME/.agents/skills/"
 ```
+
+If either destination already exists, inspect it before copying to avoid overwriting a local skill. Do not install the same skill from multiple locations. See your agent's installation documentation for other clients.
 
 Requirements for GitHub CLI fallback: Git, authenticated `gh`, and Python 3.9+ for the monitor script. Repository-native tooling may have its own requirements.
 
@@ -37,6 +74,10 @@ python3 skills/monitor-pr/scripts/watch_pr.py --repo OWNER/REPO --pr 123 --requi
 ```
 
 No required check names means observed status only, not verified policy success. The generic watcher cannot establish exact base/run provenance or certify merge readiness. Repository-specific instructions take precedence; human review and merge authority are preserved.
+
+## Releases
+
+[Release Please](https://github.com/googleapis/release-please-action) prepares version bumps and changelog entries from Conventional Commits. A human reviews and merges the release PR; the release workflow validates the merged candidate before publication. See [the release process](docs/releases.md) for setup, permissions and recovery.
 
 ## Development
 
