@@ -1,0 +1,14 @@
+interface:
+  display_name: Create PR
+  short_description: Create repository-native PRs and monitor checks
+  default_prompt: Use $create-pr to publish the current work and monitor its pull
+    request checks.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

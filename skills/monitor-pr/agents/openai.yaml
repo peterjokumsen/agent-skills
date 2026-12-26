@@ -1,0 +1,14 @@
+interface:
+  display_name: Monitor PR
+  short_description: Monitor current PR checks and report failures
+  default_prompt: Use $monitor-pr to watch the current pull request and report its
+    CI status.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
