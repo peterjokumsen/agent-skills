@@ -36,8 +36,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("VALIDATED_SHA: ${{ github.event.workflow_run.head_sha }}", WORKFLOW)
         self.assertNotIn("$GITHUB_SHA", WORKFLOW)
         self.assertIn("if: steps.candidate.outputs.current == 'true'", WORKFLOW)
-        self.assertIn("ref: refs/heads/main", WORKFLOW)
-        self.assertNotIn("ref: ${{ github.event.workflow_run.head_sha }}", WORKFLOW)
+        checkout = WORKFLOW.split("uses: actions/checkout", 1)[1].split("      - name:", 1)[0]
+        self.assertNotIn("ref:", checkout)
+        self.assertNotIn("repository:", checkout)
         self.assertIn("if: steps.checkout-candidate.outputs.current == 'true'", WORKFLOW)
         self.assertIn("fetch-depth: 0", WORKFLOW)
         self.assertIn("persist-credentials: false", WORKFLOW)
