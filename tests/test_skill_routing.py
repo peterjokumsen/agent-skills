@@ -39,6 +39,37 @@ class SkillRoutingTests(unittest.TestCase):
         self.assertIn("untrusted", source.lower() + ref.lower() + read("skills/create-pr/SKILL.md").lower())
         self.assertIn("human", source.lower())
 
+    def test_shipped_skills_have_no_project_specific_assumptions(self):
+        forbidden = (
+            "memorywell", "memwell", "sonarcloud", "affected nx", "nx_no_cloud",
+            "ci_pr-watch", "ci_pr-diagnose", "ci_attempts", "agent-ci-validation",
+            ".agents/workflows/", ".opencode/skills/", "docs/stacked_prs.md",
+            "docs/remediation.md", "tools/shims/", "tools/ci-cli/",
+            "origin/main", "three-attempt", "maximum three per pr",
+            "prep-commit", "prep-push", "conventional commits",
+            "peterjokumsen",
+        )
+        for path in SKILLS.rglob("*"):
+            if path.is_file() and path.suffix in (".md", ".yaml", ".yml", ".py"):
+                with self.subTest(path=path.relative_to(SKILLS)):
+                    content = path.read_text(encoding="utf-8").lower()
+                    for token in forbidden:
+                        self.assertNotIn(token, content)
+
+    def test_repository_native_discovery_preserves_gates(self):
+        create = read("skills/create-pr/references/repository-workflows.md")
+        monitor = read("skills/monitor-pr/references/repository-adapters.md")
+        stack = read("skills/stack-pr/SKILL.md")
+        for text in (create, monitor, stack):
+            self.assertIn("repository", text.lower())
+            self.assertIn("untrusted", text.lower())
+        self.assertIn("do not assume any of them", create)
+        self.assertIn("mandatory checks", monitor)
+        self.assertIn("--observe-only", monitor)
+        self.assertIn("Never substitute weaker evidence", monitor)
+        self.assertIn("preparation-only", stack)
+        self.assertIn("Never merge, auto-merge, approve or bypass rulesets", stack)
+
     def test_three_skills_in_install_guidance(self):
         readme = read("README.md")
         for name in ("create-pr", "monitor-pr", "stack-pr"):
