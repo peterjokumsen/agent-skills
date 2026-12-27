@@ -7,8 +7,8 @@ Open an issue describing the skill's target use case or proposed change. Keep pu
 - Keep the skill independently installable. Document dependencies, permission boundaries, failure handling, and fallbacks.
 - Prefer native repository workflows to hard-coded assumptions. Discover conventions from the active repository; keep project-specific examples, script paths and quality gates out of distributed skills; do not include credentials or private repository data.
 - Add offline tests for scripts, especially malformed output, missing evidence, timeouts and non-success paths. Never rely on live writes, tokens or paid services in CI.
-- Update the README catalog when appropriate. Use Conventional Commits; Release Please maintains the CHANGELOG and repository-wide version. Run the test commands in README and add a CI test step for any new script test suite.
+- Update the README catalog when appropriate. Use Conventional Commits; Successful main CI publishes affected skills under independent version tags; commit type does not control release eligibility. Run the test commands in README and add a CI test step for any new script test suite.
 
 PRs are reviewed and merged by humans. CI success is evidence, not merge permission.
 
-See [the release process](docs/releases.md) for versioning and release PR requirements.
+See [the release process](docs/releases.md) for versioning and release requirements.

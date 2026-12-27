@@ -36,7 +36,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("VALIDATED_SHA: ${{ github.event.workflow_run.head_sha }}", WORKFLOW)
         self.assertNotIn("$GITHUB_SHA", WORKFLOW)
         self.assertIn("if: steps.candidate.outputs.current == 'true'", WORKFLOW)
-        self.assertNotIn("actions/checkout", WORKFLOW)
+        self.assertIn("ref: ${{ github.event.workflow_run.head_sha }}", WORKFLOW)
+        self.assertIn("fetch-depth: 0", WORKFLOW)
+        self.assertIn("persist-credentials: false", WORKFLOW)
+        self.assertIn("run: python3 scripts/release_skills.py", WORKFLOW)
+        self.assertIn("contents: write", WORKFLOW)
+        self.assertNotIn("pull-requests: write", WORKFLOW)
+        self.assertNotIn("issues: write", WORKFLOW)
+        self.assertNotIn("release-please", WORKFLOW)
+        self.assertIn("cancel-in-progress: false", WORKFLOW)
         self.assertNotIn("actions/download-artifact", WORKFLOW)
 
     def run_candidate_guard(self, validated, head, gh_exit=0):
@@ -69,6 +77,17 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for invalid in ("", "not-a-sha"):
             with self.subTest(invalid=invalid):
                 self.assertEqual(self.run_candidate_guard(invalid, SHA), (1, ""))
+
+    def test_invalid_main_head_fails_closed(self):
+        self.assertEqual(self.run_candidate_guard(SHA, "not-a-sha"), (1, ""))
+
+    def test_candidate_guard_precedes_checkout_and_publishing(self):
+        guard = WORKFLOW.index("id: candidate")
+        checkout = WORKFLOW.index("uses: actions/checkout")
+        publish = WORKFLOW.index("run: python3 scripts/release_skills.py")
+        self.assertLess(guard, checkout)
+        self.assertLess(checkout, publish)
+        self.assertEqual(WORKFLOW.count("if: steps.candidate.outputs.current == 'true'"), 2)
 
     def test_api_failure_does_not_authorize_release(self):
         code, output = self.run_candidate_guard(SHA, SHA, gh_exit=2)
