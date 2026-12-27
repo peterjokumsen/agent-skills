@@ -1,23 +1,29 @@
 # Release process
 
-The repository is one semantic-versioned package, so both companion skills are released together. Release Please uses the root manifest and `version.txt`; individual skill folders need no duplicate version fields. Before the first release, an empty manifest and `0.0.0` mark the unpublished state. The initial version is configured as 1.0.0.
+Each skill is independently versioned. Git tags and GitHub Releases are the version registry; there are no release PRs, version files or new entries in the historical repository-wide CHANGELOG.
 
-## One-time owner setup
+## Versioning
 
-1. Under **Settings → Actions → General → Workflow permissions**, enable **Allow GitHub Actions to create and approve pull requests**. The release workflow creates/updates PRs but never approves or merges them. No PAT or extra secret is needed; the job requests narrowly scoped permissions on the built-in token.
-2. Protect `main` using a ruleset/branch protection requiring pull requests, the `Validate skills` check and an up-to-date base before merging. Do not permit automation to bypass these requirements. This is important because Release Please queries the live target branch; the workflow checks that main still matches the validated SHA immediately before invoking it, but branch changes during the action are not atomic with that check.
-3. Enable GitHub Actions as needed. Review any pending workflow approvals on automated release PRs: GitHub may require a maintainer to select **Approve workflows to run** for PRs created by the built-in token. Do not merge before CI succeeds. See [GitHub's workflow trigger guidance](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
+- Tags use `<skill>/vMAJOR.MINOR.PATCH`, e.g. `create-pr/v1.1.2`.
+- A skill whose complete directory tree differs from its last version gets a patch bump, regardless of commit message. Multiple unreleased changes are included in one release. Documentation, CI and test changes outside a skill directory do not trigger a version bump; removed skills are not released.
+- A new skill starts at `v1.0.0`. Existing shared releases and tags are preserved. Until a skill has its own tag, the migration baseline is the last shared release `v1.1.1` (commit `4e5d24a7a2c887b71528b13bab2474dfac0ca92e`); if its directory changed since then, it receives `v1.1.2`.
+- Tags are immutable; do not move or delete existing tags. Releases provide GitHub's source archives at the tagged commit. Install the specific skill, not all skills from another skill's version tag. There is deliberately no single latest release for the entire collection; use the release list and matching skill tag.
 
 ## Normal lifecycle
 
-- Merge ordinary issue-scoped PRs using Conventional Commits: `fix:` for patches, `feat:` for minor releases, and `!` or a `BREAKING CHANGE:` footer for major releases. Preserve those messages when squash merging.
-- CI runs once for each push to `main` (or a manual CI dispatch on `main`). Its completion triggers the separate release workflow using `workflow_run`. Only a successful push or manual CI run from this repository's `main` can execute the privileged release job; failed, cancelled, fork and PR runs cannot release. The job compares the triggering run's `head_sha` to the live main head, not the release workflow's own SHA. If main has advanced, the stale run skips publication. No CI tests are repeated in CD and no untrusted code, caches or artifacts are consumed.
-- Release Please opens/updates a dedicated release PR with the proposed version and changelog. Review the changes, ensure the release PR has passed CI, then merge it manually.
-- The next successful main CI run triggers the release workflow, which creates the tag and GitHub Release for the merged release PR (e.g. `v1.0.0`). GitHub hosts source archives; no separate registry or paid deployment service is needed.
-- Users can install an explicit tag as documented in README. A full commit SHA provides immutable pinning.
+1. Merge an ordinary issue-scoped PR after human review and all required checks. Continue using Conventional Commits for readable history.
+2. CI runs once on `main`. CD runs on completion of that CI workflow. Only a successful push or manual CI run from this repository's `main` can execute the privileged release job. Failed, cancelled, fork and PR runs cannot release.
+3. CD checks the triggering run's `head_sha` against live main, checks out the trusted default-branch snapshot (workflow_run default checkout, without event-supplied ref or repository overrides) with full history and tags, and verifies its HEAD still equals the validated SHA before executing any repository release code. It then compares skill trees. It rechecks main before each publication. If main has advanced, a newer successful CI run must authorize further releases. A release always targets the exact validated commit even if main advances during the API request.
+4. For each affected skill, CD creates the tag and GitHub Release via a single GitHub API request. Unchanged skills produce no release. CD does not rerun CI, consume artifacts or open release PRs.
+
+## Owner setup and permissions
+
+Keep main protected with the existing PR and quality gates. The release job uses the built-in token with `contents: write` only; CI remains read-only. No PAT, extra secret or permission to create/approve PRs is needed for this process. No repository setting changes are required by this migration.
 
 ## Recovery
 
-If the workflow fails, inspect the validation and release logs, check whether a release PR/tag already exists, and correct the underlying issue through a PR or authorized settings change. For recovery, rerun or manually dispatch CI on the latest `main`; successful completion triggers CD again. There is no independent CD dispatch that bypasses CI. Do not force-update tags, bypass validation, approve your own automation or manually publish a release just to clear a failed run.
+Inspect the CI and release logs. Rerun or manually dispatch CI on the latest main after fixing the cause. The workflow compares against the last per-skill tags rather than just the latest merge, so successful partial publications are not duplicated and missed changes are picked up. If a release request created a tag but not its release, rerunning on the same validated SHA can complete it without moving the tag.
 
-A release PR, release tag, and actual publication are separate states. The release workflow file must be present on the default branch before GitHub can trigger it; ordinary feature PRs validate the configuration and cannot execute the privileged release job. First-release verification must occur on main after the owner enables the settings and merges the reviewed release PR.
+If a version tag has no published release and belongs to an older commit, or a draft/conflicting release exists, the workflow fails closed: investigate the tag and its validated CI evidence before owner-authorized recovery. Never force-update a tag, bypass CI or publish an unvalidated commit. There is no independent CD dispatch.
+
+The privileged release job only runs from the default branch. Ordinary PRs test the planning logic and trust boundary offline; live publication is verified after a human merges the workflow and CI succeeds.

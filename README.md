@@ -37,13 +37,13 @@ The last command removes these skills from Codex; omit the agent option to selec
 
 ### Install a specific version
 
-All skills share a repository-wide [Semantic Versioning](https://semver.org/) version. Choose a published tag from [GitHub Releases](https://github.com/peterjokumsen/agent-skills/releases). For example, once the first release is published:
+Each skill has its own [Semantic Versioning](https://semver.org/) tags. Choose the desired skill and its published tag from [GitHub Releases](https://github.com/peterjokumsen/agent-skills/releases). For example, after the new release publishes:
 
 ```sh
-npx skills add peterjokumsen/agent-skills@v1.0.0 -g -a codex
+npx skills add 'https://github.com/peterjokumsen/agent-skills/tree/create-pr%2Fv1.1.2' --skill create-pr -g -a codex
 ```
 
-Re-run the install with a newer tag to upgrade a pinned installation. You can also pin a full commit SHA for reproducibility. An unversioned install follows the default branch.
+Use a URL with the tag's slash encoded as `%2F`; shorthand `owner/repo@...` can interpret a named tag as a skill selector. Install each skill using its own tag (the archive contains a repository snapshot, not independently versioned copies of every skill). Re-run the install with a newer tag to upgrade a pinned installation. Historical shared tags such as `v1.1.1` remain available. You can also pin a full commit SHA for reproducibility. An unversioned install follows the default branch.
 
 ### Manual installation
 
@@ -79,7 +79,7 @@ Replace ACTUAL_REQUIRED_CHECK with a check name discovered from your repository.
 
 ## Releases
 
-[Release Please](https://github.com/googleapis/release-please-action) prepares version bumps and changelog entries from Conventional Commits. A human reviews and merges the release PR; successful CI on `main` triggers the release workflow without repeating tests; publication is gated on that CI run's validated commit still being current. See [the release process](docs/releases.md) for setup, permissions and recovery.
+A successful CI run on `main` automatically publishes a GitHub Release for each new or changed skill, regardless of the commit type. Existing skills receive a patch bump; new skills start at `v1.0.0`. Releases target the exact validated commit and do not require release PRs. See [the release process](docs/releases.md) for versioning, permissions and recovery.
 
 ## Development
 

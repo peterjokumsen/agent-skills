@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   release:
-    name: Prepare or publish release
+    name: Publish affected skills
     if: >-
       github.repository == 'peterjokumsen/agent-skills' &&
       github.event.workflow_run.conclusion == 'success' &&
@@ -29,8 +29,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-      issues: write
-      pull-requests: write
     steps:
       - name: Check CI candidate is still main
         id: candidate
@@ -45,6 +43,10 @@ jobs:
             exit 1
           fi
           head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Missing or invalid main head SHA."
+            exit 1
+          fi
           if [[ "$head" != "$VALIDATED_SHA" ]]; then
             echo "::notice::Main advanced; a newer successful CI run must authorize release."
             echo "current=false" >> "$GITHUB_OUTPUT"
@@ -52,11 +54,36 @@ jobs:
             echo "current=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Release Please
+      - name: Check out trusted default-branch snapshot
         if: steps.candidate.outputs.current == 'true'
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          token: ${{ github.token }}
-          target-branch: main
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify checkout matches CI candidate
+        id: checkout-candidate
+        if: steps.candidate.outputs.current == 'true'
+        env:
+          VALIDATED_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$VALIDATED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Missing or invalid CI candidate SHA."
+            exit 1
+          fi
+          checked_out="$(git rev-parse HEAD)"
+          if [[ "$checked_out" != "$VALIDATED_SHA" ]]; then
+            echo "::notice::Main advanced during checkout; skip publication."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish affected skill releases
+        if: steps.checkout-candidate.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: python3 scripts/release_skills.py
