@@ -1,0 +1,14 @@
+interface:
+  display_name: Stack PR
+  short_description: Publish dependent PR stacks safely using repo tooling
+  default_prompt: Use $stack-pr to split and publish dependent changes as an
+    ordered, reviewable stack, then monitor every PR.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
