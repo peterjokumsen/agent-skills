@@ -64,7 +64,7 @@ Requirements for GitHub CLI fallback: Git, authenticated `gh`, and Python 3.9+ f
 
 Ask your agent to:
 
-- Use `create-pr` to publish the current issue-scoped changes as a single PR and report CI results.
+- Use `create-pr` to publish the current scoped changes as a single PR and report CI results.
 - Use `stack-pr` for dependent multi-PR changes; it coordinates `create-pr` and `monitor-pr` and uses the repository-approved stack tool.
 - Use `monitor-pr` to monitor PR #123 in the active repository without changing code.
 - Use `monitor-pr` to report the status of every layer in an existing PR stack.
@@ -72,10 +72,10 @@ Ask your agent to:
 For direct read-only monitoring, pass the actual required checks defined by your repository:
 
 ```sh
-python3 skills/monitor-pr/scripts/watch_pr.py --repo OWNER/REPO --pr 123 --require-check CI
+python3 skills/monitor-pr/scripts/watch_pr.py --repo OWNER/REPO --pr 123 --require-check ACTUAL_REQUIRED_CHECK
 ```
 
-No required check names means observed status only, not verified policy success. The generic watcher cannot establish exact base/run provenance or certify merge readiness. Repository-specific instructions take precedence; human review and merge authority are preserved.
+Replace ACTUAL_REQUIRED_CHECK with a check name discovered from your repository. No required check names means observed status only, not verified policy success. The generic watcher cannot establish exact base/run provenance or certify merge readiness. Repository-specific instructions take precedence; human review and merge authority are preserved.
 
 ## Releases
 
