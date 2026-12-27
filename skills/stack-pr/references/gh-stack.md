@@ -6,7 +6,7 @@ These commands are **examples** of the GitHub CLI stack extension workflow; the 
 
 - From the intended repository/worktree, inspect `gh stack --version`, `gh stack --help` and the specific `gh stack <subcommand> --help`. Verify the GitHub host, authenticated account, trunk and local/remote branch state.
 - Read repository-native stack documentation first. Do not override prescribed tools, local preparation scripts or merge constraints.
-- Confirm layers are actual dependent changes. Validate each diff against its parent and retain issue-scoped commits.
+- Confirm layers are actual dependent changes. Validate each diff against its parent and retain authorized scoped commits.
 
 ## Typical flows (verify syntax before use)
 
@@ -29,4 +29,4 @@ Do not assume `submit` and `link` have identical tracking behavior. Do not assum
 4. Record incomplete checks and publication uncertainty explicitly. Notify owner when safe recovery is not established.
 5. Use **monitor-pr** on every current layer at convergence. If policy requires exact base/run provenance, use the authoritative repository watcher; a generic snapshot alone is not enough.
 
-For the MemoryWell repository, read its `docs/STACKED_PRS.md` and `.agents/workflows/implement.md` for binding conventions. These examples must not be imposed on other repositories.
+Discover stack conventions from applicable repository instructions and linked local workflow documentation. Follow the discovered branch, issue, validation, monitoring and review requirements; do not assume a particular trunk, provider or remediation procedure.
