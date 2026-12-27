@@ -27,13 +27,14 @@ jobs:
     name: Snyk code scan (optional)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: ${{ secrets.SNYK_TOKEN != '' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - uses: snyk/actions/setup@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
+        if: ${{ secrets.SNYK_TOKEN != '' }}
       - name: Run Snyk Code
+        if: ${{ secrets.SNYK_TOKEN != '' }}
         run: snyk code test --severity-threshold=high
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
