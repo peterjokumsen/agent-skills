@@ -32,10 +32,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: snyk/actions/setup@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
-        if: ${{ secrets.SNYK_TOKEN != '' }}
       - name: Run Snyk Code
-        if: ${{ secrets.SNYK_TOKEN != '' }}
-        run: snyk code test --severity-threshold=high
+        run: |
+          if [ -z "$SNYK_TOKEN" ]; then
+            echo "SNYK_TOKEN not set; skipping Snyk scan."
+            exit 0
+          fi
+          snyk code test --severity-threshold=high
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         continue-on-error: true
