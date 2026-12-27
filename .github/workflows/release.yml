@@ -54,16 +54,36 @@ jobs:
             echo "current=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Check out validated main commit
+      - name: Check out trusted main
         if: steps.candidate.outputs.current == 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: refs/heads/main
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Publish affected skill releases
+      - name: Verify checkout matches CI candidate
+        id: checkout-candidate
         if: steps.candidate.outputs.current == 'true'
+        env:
+          VALIDATED_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$VALIDATED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Missing or invalid CI candidate SHA."
+            exit 1
+          fi
+          checked_out="$(git rev-parse HEAD)"
+          if [[ "$checked_out" != "$VALIDATED_SHA" ]]; then
+            echo "::notice::Main advanced during checkout; skip publication."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish affected skill releases
+        if: steps.checkout-candidate.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VALIDATED_SHA: ${{ github.event.workflow_run.head_sha }}

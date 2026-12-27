@@ -13,7 +13,7 @@ Each skill is independently versioned. Git tags and GitHub Releases are the vers
 
 1. Merge an ordinary issue-scoped PR after human review and all required checks. Continue using Conventional Commits for readable history.
 2. CI runs once on `main`. CD runs on completion of that CI workflow. Only a successful push or manual CI run from this repository's `main` can execute the privileged release job. Failed, cancelled, fork and PR runs cannot release.
-3. CD checks the triggering run's `head_sha` against live main, checks out only that exact trusted commit with full history and tags, and compares skill trees. It rechecks main before each publication. If main has advanced, a newer successful CI run must authorize further releases. A release always targets the exact validated commit even if main advances during the API request.
+3. CD checks the triggering run's `head_sha` against live main, checks out the trusted main branch with full history and tags, and verifies its HEAD still equals the validated SHA before executing any repository release code. It then compares skill trees. It rechecks main before each publication. If main has advanced, a newer successful CI run must authorize further releases. A release always targets the exact validated commit even if main advances during the API request.
 4. For each affected skill, CD creates the tag and GitHub Release via a single GitHub API request. Unchanged skills produce no release. CD does not rerun CI, consume artifacts or open release PRs.
 
 ## Owner setup and permissions
