@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1](https://github.com/peterjokumsen/agent-skills/compare/v1.1.0...v1.1.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **skills:** guard against indirect prompt injection from PR/issue text ([#11](https://github.com/peterjokumsen/agent-skills/issues/11)) ([d24be51](https://github.com/peterjokumsen/agent-skills/commit/d24be51e4890ff3d06a0c33cd722d3d09d237da5))
+
 ## [1.1.0](https://github.com/peterjokumsen/agent-skills/compare/v1.0.0...v1.1.0) (2026-12-27)
 
 
