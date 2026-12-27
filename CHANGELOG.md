@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.0](https://github.com/peterjokumsen/agent-skills/compare/v1.0.0...v1.1.0) (2026-12-27)
+
+
+### Features
+
+* **create-pr:** make skill consistent with gh stack stacked PRs ([#8](https://github.com/peterjokumsen/agent-skills/issues/8)) ([6140783](https://github.com/peterjokumsen/agent-skills/commit/6140783330374f4648539d9906d6b1a4e33da70b))
+
+
+### Bug Fixes
+
+* **ci:** upgrade checkout to Node.js 24 ([#5](https://github.com/peterjokumsen/agent-skills/issues/5)) ([02ee2cb](https://github.com/peterjokumsen/agent-skills/commit/02ee2cb42003ecd0570bbb539147f2124fba562a))
+
 ## 1.0.0 (2026-12-26)
 
 
