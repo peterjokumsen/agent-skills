@@ -8,8 +8,9 @@ Reusable, repository-aware AI agent skills following the [Agent Skills format](h
 
 | Skill | Purpose |
 | --- | --- |
-| [create-pr](skills/create-pr/SKILL.md) | Prepare, validate, publish or reuse a GitHub PR using repository conventions; then monitor its checks. Supports stacked PRs. |
+| [create-pr](skills/create-pr/SKILL.md) | Prepare, validate and publish a single repository-native PR; delegate dependent stacks. |
 | [monitor-pr](skills/monitor-pr/SKILL.md) | Observe PR checks, identify failures and report evidence using repository-native tooling or a bounded GitHub CLI fallback. |
+| [stack-pr](skills/stack-pr/SKILL.md) | Plan, publish and monitor a dependent stack of PRs using approved tooling such as `gh stack`. |
 
 ## Install
 
@@ -21,22 +22,22 @@ Use the [Skills CLI](https://github.com/vercel-labs/skills) (requires Node.js 22
 npx skills add peterjokumsen/agent-skills -g -a codex
 ```
 
-Select both skills for the complete create-and-monitor workflow. The `-g` flag installs for your user across projects. For other coding agents, omit `-a codex` and select your agents interactively.
+Select all three skills for single-PR and stacked-PR workflows. The `-g` flag installs for your user across projects. For other coding agents, omit `-a codex` and select your agents interactively.
 
 ### Manage installed skills
 
 ```sh
 npx skills list -g
 npx skills check -g
-npx skills update -g create-pr monitor-pr
-npx skills remove -g -a codex create-pr monitor-pr
+npx skills update -g create-pr monitor-pr stack-pr
+npx skills remove -g -a codex create-pr monitor-pr stack-pr
 ```
 
 The last command removes these skills from Codex; omit the agent option to select other agents. Review update and removal prompts before confirming.
 
 ### Install a specific version
 
-Both skills share a repository-wide [Semantic Versioning](https://semver.org/) version. Choose a published tag from [GitHub Releases](https://github.com/peterjokumsen/agent-skills/releases). For example, once the first release is published:
+All skills share a repository-wide [Semantic Versioning](https://semver.org/) version. Choose a published tag from [GitHub Releases](https://github.com/peterjokumsen/agent-skills/releases). For example, once the first release is published:
 
 ```sh
 npx skills add peterjokumsen/agent-skills@v1.0.0 -g -a codex
@@ -52,7 +53,7 @@ Clone the repository (optionally check out a reviewed tag or commit) and copy th
 git clone https://github.com/peterjokumsen/agent-skills.git
 cd agent-skills
 mkdir -p "$HOME/.agents/skills"
-cp -a skills/create-pr skills/monitor-pr "$HOME/.agents/skills/"
+cp -a skills/create-pr skills/monitor-pr skills/stack-pr "$HOME/.agents/skills/"
 ```
 
 If either destination already exists, inspect it before copying to avoid overwriting a local skill. Do not install the same skill from multiple locations. See your agent's installation documentation for other clients.
@@ -63,7 +64,8 @@ Requirements for GitHub CLI fallback: Git, authenticated `gh`, and Python 3.9+ f
 
 Ask your agent to:
 
-- Use `create-pr` to publish the current issue-scoped changes and report CI results.
+- Use `create-pr` to publish the current issue-scoped changes as a single PR and report CI results.
+- Use `stack-pr` for dependent multi-PR changes; it coordinates `create-pr` and `monitor-pr` and uses the repository-approved stack tool.
 - Use `monitor-pr` to monitor PR #123 in the active repository without changing code.
 - Use `monitor-pr` to report the status of every layer in an existing PR stack.
 
