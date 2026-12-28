@@ -79,29 +79,40 @@ Optional [OpenCode custom commands](https://opencode.ai/docs/commands/) provide 
 
 ### Install commands
 
-Clone this repository into a separate directory. For a reproducible installation, select a published `opencode-commands/v...` tag from GitHub Releases; the first bundle version is `opencode-commands/v1.0.0`. Choose a version that includes the commands you need.
+Clone this repository into a separate directory. The installer script is available on the default branch; published bundle tags created before the installer was added, such as `opencode-commands/v1.0.0` and `opencode-commands/v1.0.1`, do not contain it. If you pin a published tag or commit, verify it includes `scripts/install-commands.sh`, or use the manual copy fallback below.
 
 ```sh
 git clone https://github.com/peterjokumsen/agent-skills.git
 cd agent-skills
-# Optional: pin a published bundle version.
-# git checkout --detach opencode-commands/v1.0.0
+# Optional: pin a commit or published bundle tag that includes the installer.
+# git checkout --detach <tag-or-commit>
 
 # Global: applies across projects.
+./scripts/install-commands.sh
+```
+
+For project-local installation instead, run the installer from the cloned agent-skills directory, using an absolute path to your target repository:
+
+```sh
+./scripts/install-commands.sh --destination /absolute/path/to/project/.opencode/commands
+```
+
+The installer copies every `commands/opencode/*.md` file into the destination and leaves unrelated files alone. Existing identical files are reported as up to date; differing same-name files are skipped with a nonzero exit unless you pass `--force` to overwrite them. Run `./scripts/install-commands.sh --help` for all options.
+
+<details>
+<summary>Manual copy fallback</summary>
+
+```sh
 destination="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/commands"
 mkdir -p "$destination"
 cp -i commands/opencode/*.md "$destination/"
 ```
 
-For project-local installation instead, run the copy from the cloned agent-skills directory, using an absolute path to your target repository:
+For project-local installation, set `destination` to `/absolute/path/to/project/.opencode/commands` instead.
 
-```sh
-destination="/absolute/path/to/project/.opencode/commands"
-mkdir -p "$destination"
-cp -i commands/opencode/*.md "$destination/"
-```
+</details>
 
-Review any overwrite prompts, including existing same-name commands. To upgrade, fetch and check out the desired published bundle tag and repeat the copy; remove only obsolete files you installed. Do not install duplicate commands at multiple scopes unless intentionally overriding them. Restart OpenCode if needed and try `/review`, `/monitor 123` or `/implement 142`. Arguments are optional context passed through the template, not shell commands.
+With the manual fallback, review any overwrite prompts, including existing same-name commands. To upgrade, fetch and check out the desired tag or commit that includes the installer and repeat the installation; remove only obsolete files you installed. Do not install duplicate commands at multiple scopes unless intentionally overriding them. Restart OpenCode if needed and try `/review`, `/monitor 123` or `/implement 142`. Arguments are optional context passed through the template, not shell commands.
 
 Run `/workflow` before implementing changes, or `/workflow apps/example` to focus the audit on a path. The report identifies applicable sources and precedence, an ordered runbook, evidence versus assumptions, conflicts and approval boundaries. It describes workflow commands without executing them; it cannot verify inaccessible instructions or predict future agent behavior.
 
