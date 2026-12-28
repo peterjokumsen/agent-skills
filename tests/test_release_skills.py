@@ -127,6 +127,81 @@ class ReleasePlanningTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.plan({"create-pr/v1.1.2": "published"})
 
+    def test_new_bundle_starts_independently_at_v1(self):
+        self.write("commands/opencode/review.md", "review")
+        candidate = self.commit()
+        self.assertEqual(self.plan(), [
+            release.Release("opencode-commands", "opencode-commands/v1.0.0", candidate, None)
+        ])
+
+    def test_bundle_only_changes_and_catch_up(self):
+        path = "commands/opencode/review.md"
+        tag = "opencode-commands/v1.0.9"
+        self.write(path, "initial")
+        self.commit()
+        release.git("tag", tag)
+        published = {tag: "published"}
+        self.write("README.md", "docs only")
+        self.commit()
+        self.assertEqual(self.plan(published), [])
+        self.write(path, "changed")
+        self.commit()
+        self.write("README.md", "later CI")
+        candidate = self.commit()
+        self.assertEqual(self.plan(published), [
+            release.Release("opencode-commands", "opencode-commands/v1.0.10", candidate, tag)
+        ])
+
+    def test_skill_and_bundle_versions_are_independent(self):
+        self.write("commands/opencode/review.md", "initial")
+        self.commit()
+        tag = "opencode-commands/v1.0.0"
+        release.git("tag", tag)
+        self.write("skills/create-pr/SKILL.md", "changed")
+        candidate = self.commit()
+        published = {tag: "published"}
+        self.assertEqual(self.plan(published), [
+            release.Release("create-pr", "create-pr/v1.1.2", candidate, "v1.1.1")
+        ])
+        self.write("commands/opencode/review.md", "changed")
+        candidate = self.commit()
+        self.assertEqual([r.tag for r in self.plan(published)],
+                         ["create-pr/v1.1.2", "opencode-commands/v1.0.1"])
+
+    def test_bundle_recovery_and_conflicts(self):
+        self.write("commands/opencode/review.md", "initial")
+        candidate = self.commit()
+        tag = "opencode-commands/v1.0.0"
+        with self.assertRaisesRegex(ValueError, "without matching local tag"):
+            self.plan({tag: "published"})
+        release.git("tag", tag)
+        self.assertEqual(self.plan(), [
+            release.Release("opencode-commands", tag, candidate, None)
+        ])
+        self.assertEqual(self.plan({tag: "published"}), [])
+        with self.assertRaisesRegex(ValueError, "Unpublished or draft tag"):
+            self.plan({tag: "draft"})
+        self.write("README.md", "later")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "Unpublished or draft tag"):
+            self.plan()
+
+    def test_removed_bundle_is_not_released(self):
+        path = "commands/opencode/review.md"
+        self.write(path, "initial")
+        self.commit()
+        tag = "opencode-commands/v1.0.0"
+        release.git("tag", tag)
+        Path(path).unlink()
+        self.commit()
+        self.assertEqual(self.plan({tag: "published"}), [])
+
+    def test_reserved_bundle_name_cannot_be_skill(self):
+        self.write("skills/opencode-commands/SKILL.md", "collision")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "Reserved command bundle name"):
+            self.plan()
+
     def test_invalid_tag_fails_closed(self):
         release.git("tag", "create-pr/v01.1.2")
         with self.assertRaisesRegex(ValueError, "Invalid release tag"):
@@ -147,6 +222,14 @@ class ReleasePublishingTests(unittest.TestCase):
         self.assertIn("make_latest=false", args)
         self.assertEqual(command.call_args_list[2].args,
                          ("gh", "api", f"repos/{REPO}/git/ref/tags/{self.release.tag}", "--jq", ".object.sha"))
+
+    @patch.object(release, "command", side_effect=["", "https://example.invalid/release", SHA])
+    def test_bundle_release_metadata_points_to_commands(self, command):
+        bundle = release.Release("opencode-commands", "opencode-commands/v1.0.0", SHA, None)
+        release.publish(REPO, bundle)
+        args = command.call_args_list[1].args
+        self.assertIn("name=opencode-commands v1.0.0", args)
+        self.assertIn(f"body=Version of `commands/opencode` at commit `{SHA}`.", args)
 
     @patch.object(release, "command", side_effect=["", "https://example.invalid/release", "b" * 40])
     def test_wrong_tag_target_is_not_reported_successful(self, _command):

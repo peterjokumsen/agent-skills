@@ -1,10 +1,12 @@
-"""Publish independently versioned skills from the exact CI-validated tree."""
+"""Publish independently versioned skills and command bundles from the exact CI-validated tree."""
 from dataclasses import dataclass
 import os
 import re
 import subprocess
 from typing import Optional
 
+COMMAND_BUNDLE = "opencode-commands"
+COMMAND_PATH = "commands/opencode"
 LEGACY_TAG = "v1.1.1"
 LEGACY_SHA = "4e5d24a7a2c887b71528b13bab2474dfac0ca92e"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -36,8 +38,25 @@ def skills_at(sha):
     return set(git("ls-tree", "-d", "--name-only", f"{sha}:skills").splitlines())
 
 
-def skill_tree(sha, skill):
-    return git("rev-parse", "--verify", "--end-of-options", f"{sha}:skills/{skill}")
+def release_path(name):
+    return COMMAND_PATH if name == COMMAND_BUNDLE else f"skills/{name}"
+
+
+def release_tree(sha, name):
+    return git("rev-parse", "--verify", "--end-of-options", f"{sha}:{release_path(name)}")
+
+
+def release_units(sha):
+    skills = skills_at(sha)
+    if COMMAND_BUNDLE in skills:
+        raise ValueError(f"Reserved command bundle name: {COMMAND_BUNDLE}")
+    for skill in skills:
+        if not SKILL.fullmatch(skill) or len(skill) > 64:
+            raise ValueError(f"Invalid skill directory: {skill!r}")
+        git("cat-file", "-e", f"{sha}:skills/{skill}/SKILL.md")
+    if git("ls-tree", "-d", "--name-only", sha, "--", COMMAND_PATH) == COMMAND_PATH:
+        skills.add(COMMAND_BUNDLE)
+    return sorted(skills)
 
 
 def skill_tags(skill):
@@ -52,7 +71,7 @@ def skill_tags(skill):
 
 
 def plan_releases(candidate, publications, *, legacy_sha=LEGACY_SHA):
-    """Plan against per-skill tags, falling back to the last historic shared tag."""
+    """Plan against independently published tags; legacy fallback applies only to skills."""
     if not SHA.fullmatch(candidate) or commit("HEAD") != candidate:
         raise ValueError("Checkout must match the full validated CI SHA")
     if commit(f"refs/tags/{LEGACY_TAG}") != legacy_sha:
@@ -61,10 +80,7 @@ def plan_releases(candidate, publications, *, legacy_sha=LEGACY_SHA):
     legacy_skills = skills_at(legacy_sha)
 
     releases = []
-    for skill in sorted(skills_at(candidate)):
-        if not SKILL.fullmatch(skill) or len(skill) > 64:
-            raise ValueError(f"Invalid skill directory: {skill!r}")
-        git("cat-file", "-e", f"{candidate}:skills/{skill}/SKILL.md")
+    for skill in release_units(candidate):
         tags = skill_tags(skill)
         if tags:
             version, previous = tags[-1]
@@ -77,12 +93,12 @@ def plan_releases(candidate, publications, *, legacy_sha=LEGACY_SHA):
                     releases.append(Release(skill, previous, candidate, None))
                     continue
                 raise ValueError(f"Unpublished or draft tag {previous}; investigate before releasing")
-        elif skill in legacy_skills:
+        elif skill != COMMAND_BUNDLE and skill in legacy_skills:
             version, previous, base = (1, 1, 1), LEGACY_TAG, legacy_sha
         else:
             version, previous, base = None, None, None
 
-        if base is not None and skill_tree(base, skill) == skill_tree(candidate, skill):
+        if base is not None and release_tree(base, skill) == release_tree(candidate, skill):
             continue
         if version is None:
             tag = f"{skill}/v1.0.0"
@@ -112,7 +128,7 @@ def published_releases(repo):
 def publish(repo, release):
     """Create a GitHub Release and its tag in one API request, never moving tags."""
     version = release.tag.split("/", 1)[1]
-    notes = f"Version of `skills/{release.skill}` at commit `{release.sha}`."
+    notes = f"Version of `{release_path(release.skill)}` at commit `{release.sha}`."
     if release.previous:
         notes += f"\n\nPrevious version: `{release.previous}`."
     # GitHub ignores target_commitish if a tag already exists. Check the
@@ -142,9 +158,9 @@ def run(repo, candidate):
     publications = published_releases(repo)
     releases = plan_releases(candidate, publications)
     if not releases:
-        print("No affected skills to release.")
+        print("No affected skills or command bundles to release.")
     for release in releases:
-        # Recheck after planning, including between skills. A newer CI run
+        # Recheck after planning, including between release units. A newer CI run
         # will compare against the last published versions and catch up.
         head = command("gh", "api", f"repos/{repo}/git/ref/heads/main", "--jq", ".object.sha")
         if not SHA.fullmatch(head):
