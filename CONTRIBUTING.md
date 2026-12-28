@@ -9,6 +9,8 @@ Open an issue describing the skill's target use case or proposed change. Keep pu
 - Add offline tests for scripts, especially malformed output, missing evidence, timeouts and non-success paths. Never rely on live writes, tokens or paid services in CI.
 - Update the README catalog when appropriate. Use Conventional Commits; Successful main CI publishes affected skills under independent version tags; commit type does not control release eligibility. Run the test commands in README and add a CI test step for any new script test suite.
 
+OpenCode-specific commands belong in `commands/opencode/<name>.md` with a description, explicit plan/build agent and optional `$ARGUMENTS` in the prompt. Keep them thin and repository-agnostic; delegate PR operations to the matching skill instead of duplicating workflows. Avoid pre-prompt shell execution and update the command catalog and offline tests together.
+
 PRs are reviewed and merged by humans. CI success is evidence, not merge permission.
 
 See [the release process](docs/releases.md) for versioning and release requirements.

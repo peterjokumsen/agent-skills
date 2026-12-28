@@ -60,6 +60,49 @@ If either destination already exists, inspect it before copying to avoid overwri
 
 Requirements for GitHub CLI fallback: Git, authenticated `gh`, and Python 3.9+ for the monitor script. Repository-native tooling may have its own requirements.
 
+## OpenCode commands
+
+Optional [OpenCode custom commands](https://opencode.ai/docs/commands/) provide short entry points into repository-aware workflows. Install the companion skills for PR operations (for OpenCode, use the Skills CLI with `-a opencode`). Commands do not include or replace the skills.
+
+| Command | Purpose |
+| --- | --- |
+| [/review](commands/opencode/review.md) | Review branch and working-tree changes without edits. |
+| [/commit](commands/opencode/commit.md) | Draft a commit message without staging or committing. |
+| [/affected](commands/opencode/affected.md) | Run affected checks without source remediation. |
+| [/infra-check](commands/opencode/infra-check.md) | Validate infrastructure locally; no cloud writes. |
+| [/handoff](commands/opencode/handoff.md) | Produce a fresh-session continuation prompt. |
+| [/pr](commands/opencode/pr.md) | Publish scoped PRs via the companion skills. |
+| [/monitor](commands/opencode/monitor.md) | Observe PR or stack checks without remediation. |
+| [/implement](commands/opencode/implement.md) | Implement scoped work and publish PRs without merging. |
+
+### Install commands
+
+Clone this repository into a separate directory. For a reproducible installation, select a published `opencode-commands/v...` tag from GitHub Releases when available; the first bundle version is planned as `opencode-commands/v1.0.0`.
+
+```sh
+git clone https://github.com/peterjokumsen/agent-skills.git
+cd agent-skills
+# Optional: pin a published bundle version.
+# git checkout --detach opencode-commands/v1.0.0
+
+# Global: applies across projects.
+destination="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/commands"
+mkdir -p "$destination"
+cp -i commands/opencode/*.md "$destination/"
+```
+
+For project-local installation instead, run the copy from the cloned agent-skills directory, using an absolute path to your target repository:
+
+```sh
+destination="/absolute/path/to/project/.opencode/commands"
+mkdir -p "$destination"
+cp -i commands/opencode/*.md "$destination/"
+```
+
+Review any overwrite prompts, including existing same-name commands. To upgrade, fetch and check out the desired published bundle tag and repeat the copy; remove only obsolete files you installed. Do not install duplicate commands at multiple scopes unless intentionally overriding them. Restart OpenCode if needed and try `/review`, `/monitor 123` or `/implement 142`. Arguments are optional context passed through the template, not shell commands.
+
+The templates select the built-in plan/build agents and avoid automatic shell expansion of diffs or arbitrary user input. Prompt restrictions are not a permission sandbox: configure OpenCode tool permissions separately. The offline suite validates the templates and skill references; it does not run an LLM or live deployment.
+
 ## Usage
 
 Ask your agent to:
@@ -79,7 +122,7 @@ Replace ACTUAL_REQUIRED_CHECK with a check name discovered from your repository.
 
 ## Releases
 
-A successful CI run on `main` automatically publishes a GitHub Release for each new or changed skill, regardless of the commit type. Existing skills receive a patch bump; new skills start at `v1.0.0`. Releases target the exact validated commit and do not require release PRs. See [the release process](docs/releases.md) for versioning, permissions and recovery.
+A successful CI run on `main` automatically publishes a GitHub Release for each new or changed skill, regardless of the commit type. Existing skills receive a patch bump; new skills start at `v1.0.0`. Releases target the exact validated commit and do not require release PRs. The OpenCode command bundle is versioned separately from skills. See [the release process](docs/releases.md) for versioning, permissions and recovery.
 
 ## Development
 
@@ -88,6 +131,6 @@ python3 -m unittest discover -s tests -v
 python3 -m unittest discover -s skills/monitor-pr/scripts -v
 ```
 
-Tests are offline and require only Python's standard library. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding skills.
+Tests are offline and require only Python's standard library. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding skills and commands.
 
 Licensed under the [MIT License](LICENSE).
