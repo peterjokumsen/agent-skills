@@ -75,6 +75,7 @@ Optional [OpenCode custom commands](https://opencode.ai/docs/commands/) provide 
 | [/pr](commands/opencode/pr.md) | Publish scoped PRs via the companion skills. |
 | [/monitor](commands/opencode/monitor.md) | Observe PR or stack checks without remediation. |
 | [/implement](commands/opencode/implement.md) | Implement scoped work and publish PRs without merging. |
+| [/cleanup](commands/opencode/cleanup.md) | Preview and confirm safe removal of unused worktrees and merged local branches. |
 
 ### Install commands
 
@@ -103,6 +104,8 @@ cp -i commands/opencode/*.md "$destination/"
 Review any overwrite prompts, including existing same-name commands. To upgrade, fetch and check out the desired published bundle tag and repeat the copy; remove only obsolete files you installed. Do not install duplicate commands at multiple scopes unless intentionally overriding them. Restart OpenCode if needed and try `/review`, `/monitor 123` or `/implement 142`. Arguments are optional context passed through the template, not shell commands.
 
 Run `/workflow` before implementing changes, or `/workflow apps/example` to focus the audit on a path. The report identifies applicable sources and precedence, an ordered runbook, evidence versus assumptions, conflicts and approval boundaries. It describes workflow commands without executing them; it cannot verify inaccessible instructions or predict future agent behavior.
+
+Run `/cleanup` to preview unused linked worktrees, merged local branches and stale Git metadata/remote-tracking refs. Confirm the exact plan before cleanup; current, protected, active, dirty and unverified candidates are retained. Squash/rebase merges without exact commit ancestry are skipped, and no remote branches are deleted.
 
 The templates select the built-in plan/build agents and avoid automatic shell expansion of diffs or arbitrary user input. Prompt restrictions are not a permission sandbox: configure OpenCode tool permissions separately. The offline suite validates the templates and skill references; it does not run an LLM or live deployment.
 

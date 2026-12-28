@@ -9,7 +9,7 @@ AGENTS = {
     "review": "plan", "commit": "plan", "handoff": "plan",
     "workflow": "plan",
     "affected": "build", "infra-check": "build", "pr": "build",
-    "monitor": "build", "implement": "build",
+    "monitor": "build", "implement": "build", "cleanup": "build",
 }
 SKILL_REFERENCES = {
     "pr": {"create-pr", "stack-pr", "monitor-pr"},
@@ -65,6 +65,36 @@ class OpenCodeCommandTests(unittest.TestCase):
         # A workflow audit describes commands but must not invoke them.
         self.assertIn("Do not execute discovered workflow or validation commands", body)
         self.assertIn("Return the report in chat and stop", body)
+
+    def test_cleanup_safety_contract(self):
+        body = (COMMANDS / "cleanup.md").read_text(encoding="utf-8")
+        self.assertIn("## Inspect and preview", body)
+        self.assertIn("## Apply confirmed plan", body)
+        safeguards = (
+            "No cleanup is authorized by invocation alone",
+            "explicit confirmation of the exact plan before any cleanup mutation",
+            "Never treat arguments as confirmation",
+            "open PR heads and bases",
+            "git merge-base --is-ancestor",
+            "current or main worktree",
+            "locked worktrees",
+            "detached HEAD worktrees",
+            "untracked or ignored files",
+            "confirm no session/process needs the listed worktrees",
+            "git worktree prune --dry-run --verbose",
+            "git remote prune --dry-run",
+            "immediately before each operation",
+            "git worktree remove -- <path>",
+            "git branch -d -- <branch>",
+            "Never force removal or branch deletion",
+            "delete tags or remote branches",
+            "Honor Git refusals",
+        )
+        for safeguard in safeguards:
+            with self.subTest(safeguard=safeguard):
+                self.assertIn(safeguard, body)
+        self.assertLess(body.index("explicit confirmation of the exact plan"),
+                        body.index("## Apply confirmed plan"))
 
     def test_installation_catalog_includes_all_commands(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
