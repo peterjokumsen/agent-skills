@@ -1,4 +1,5 @@
 name: release
+run-name: 'Release from CI #${{ github.event.workflow_run.run_number }} (${{ github.event.workflow_run.conclusion }}): ${{ github.event.workflow_run.display_title }}'
 
 on:
   workflow_run:
