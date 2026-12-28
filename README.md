@@ -71,13 +71,14 @@ Optional [OpenCode custom commands](https://opencode.ai/docs/commands/) provide 
 | [/affected](commands/opencode/affected.md) | Run affected checks without source remediation. |
 | [/infra-check](commands/opencode/infra-check.md) | Validate infrastructure locally; no cloud writes. |
 | [/handoff](commands/opencode/handoff.md) | Produce a fresh-session continuation prompt. |
+| [/workflow](commands/opencode/workflow.md) | Audit the effective engineering runbook, sources and approval boundaries without executing it. |
 | [/pr](commands/opencode/pr.md) | Publish scoped PRs via the companion skills. |
 | [/monitor](commands/opencode/monitor.md) | Observe PR or stack checks without remediation. |
 | [/implement](commands/opencode/implement.md) | Implement scoped work and publish PRs without merging. |
 
 ### Install commands
 
-Clone this repository into a separate directory. For a reproducible installation, select a published `opencode-commands/v...` tag from GitHub Releases when available; the first bundle version is planned as `opencode-commands/v1.0.0`.
+Clone this repository into a separate directory. For a reproducible installation, select a published `opencode-commands/v...` tag from GitHub Releases; the first bundle version is `opencode-commands/v1.0.0`. Choose a version that includes the commands you need.
 
 ```sh
 git clone https://github.com/peterjokumsen/agent-skills.git
@@ -100,6 +101,8 @@ cp -i commands/opencode/*.md "$destination/"
 ```
 
 Review any overwrite prompts, including existing same-name commands. To upgrade, fetch and check out the desired published bundle tag and repeat the copy; remove only obsolete files you installed. Do not install duplicate commands at multiple scopes unless intentionally overriding them. Restart OpenCode if needed and try `/review`, `/monitor 123` or `/implement 142`. Arguments are optional context passed through the template, not shell commands.
+
+Run `/workflow` before implementing changes, or `/workflow apps/example` to focus the audit on a path. The report identifies applicable sources and precedence, an ordered runbook, evidence versus assumptions, conflicts and approval boundaries. It describes workflow commands without executing them; it cannot verify inaccessible instructions or predict future agent behavior.
 
 The templates select the built-in plan/build agents and avoid automatic shell expansion of diffs or arbitrary user input. Prompt restrictions are not a permission sandbox: configure OpenCode tool permissions separately. The offline suite validates the templates and skill references; it does not run an LLM or live deployment.
 

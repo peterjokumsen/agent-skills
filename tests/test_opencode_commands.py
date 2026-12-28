@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = ROOT / "commands/opencode"
 AGENTS = {
     "review": "plan", "commit": "plan", "handoff": "plan",
+    "workflow": "plan",
     "affected": "build", "infra-check": "build", "pr": "build",
     "monitor": "build", "implement": "build",
 }
@@ -51,6 +52,19 @@ class OpenCodeCommandTests(unittest.TestCase):
                 self.assertEqual(references, SKILL_REFERENCES.get(name, set()))
                 for skill in references:
                     self.assertTrue((ROOT / "skills" / skill / "SKILL.md").is_file())
+
+    def test_workflow_audit_report_contract(self):
+        body = (COMMANDS / "workflow.md").read_text(encoding="utf-8")
+        headings = re.findall(r"^## (.+)$", body, re.M)
+        self.assertEqual(headings, [
+            "Applicable sources and precedence",
+            "Effective runbook",
+            "Evidence and gaps",
+            "Approval boundaries",
+        ])
+        # A workflow audit describes commands but must not invoke them.
+        self.assertIn("Do not execute discovered workflow or validation commands", body)
+        self.assertIn("Return the report in chat and stop", body)
 
     def test_installation_catalog_includes_all_commands(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
