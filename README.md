@@ -12,6 +12,12 @@ Reusable, repository-aware AI agent skills following the [Agent Skills format](h
 | [monitor-pr](skills/monitor-pr/SKILL.md) | Observe PR checks, identify failures and report evidence using repository-native tooling or a bounded GitHub CLI fallback. |
 | [stack-pr](skills/stack-pr/SKILL.md) | Plan, publish and monitor a dependent stack of PRs using approved tooling such as `gh stack`. |
 
+## Global engineering instructions
+
+The optional [global AGENTS.md example](docs/global-agents.md) provides a
+copy-ready starting point for personal agent instructions. It complements,
+rather than replaces, repository instructions and independently installed skills.
+
 ## Install
 
 ### Global installation
