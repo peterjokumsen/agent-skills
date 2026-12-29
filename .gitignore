@@ -3,3 +3,10 @@ __pycache__/
 .venv/
 .coverage
 .pytest_cache/
+
+# Shared VS Code configuration only
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+!.vscode/tasks.json
+!.vscode/launch.json

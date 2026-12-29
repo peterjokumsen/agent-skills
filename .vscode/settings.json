@@ -1,0 +1,40 @@
+{
+  "window.title": "${dirty}${rootName} [${activeRepositoryBranchName}] — ${activeEditorShort}${separator}${appName}",
+  "files.eol": "\n",
+  "files.insertFinalNewline": true,
+  "files.exclude": {
+    "**/.venv": true,
+    "**/__pycache__": true,
+    "**/.pytest_cache": true
+  },
+  "search.exclude": {
+    "**/.venv": true,
+    "**/__pycache__": true,
+    "**/.pytest_cache": true
+  },
+  "files.watcherExclude": {
+    "**/.venv/**": true,
+    "**/__pycache__/**": true,
+    "**/.pytest_cache/**": true
+  },
+  "peacock.color": "#c2410c",
+  "workbench.colorCustomizations": {
+    "titleBar.activeBackground": "#c2410c",
+    "titleBar.activeForeground": "#ffffff",
+    "statusBar.background": "#c2410c",
+    "statusBar.foreground": "#ffffff"
+  },
+  "python.testing.unittestEnabled": true,
+  "python.testing.pytestEnabled": false,
+  "python.testing.unittestArgs": [
+    "-v",
+    "-s",
+    "tests",
+    "-p",
+    "test_*.py"
+  ],
+  "[python]": {
+    "editor.tabSize": 4,
+    "editor.insertSpaces": true
+  }
+}
