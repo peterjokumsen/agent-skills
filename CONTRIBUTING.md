@@ -14,3 +14,16 @@ OpenCode-specific commands belong in `commands/opencode/<name>.md` with a descri
 PRs are reviewed and merged by humans. CI success is evidence, not merge permission.
 
 See [the release process](docs/releases.md) for versioning and release requirements.
+
+## VS Code
+
+Open the repository root with `code .`. Install recommended extensions
+and select Python 3.9 or newer. No extra Python dependencies are needed.
+
+- **Validate: Test** runs both offline unittest suites in CI order.
+  Individual tasks and Run and Debug entries are also available.
+- Test Explorer discovers the root tests; use the dedicated task/debug
+  configuration for the separate monitor-pr suite.
+- The editor does not run live PR operations, release scripts or automatic
+  formatters. Formatting preferences are language-specific; Python uses
+  four spaces. All tasks are relative to the current worktree.
