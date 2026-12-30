@@ -3,7 +3,6 @@
 import argparse
 import json
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -15,6 +14,7 @@ SKIP_DIRS = {
 MAX_DOCS = 200
 MAX_DOC_BYTES = 4 * 1024 * 1024
 MAX_FILE_BYTES = 512 * 1024
+DOC_SUFFIXES = (".md", ".txt", ".rst")
 FALLBACK = (
     "Use a repository-documented fallback such as IDE Connected Mode or "
     "manual verification; never claim a local Sonar pass."
@@ -45,51 +45,67 @@ def _read_text(path, limit=MAX_FILE_BYTES):
         return ""
 
 
-def _documentation(root):
+def _is_doc_file(path):
+    return path.suffix.lower() in DOC_SUFFIXES
+
+
+def _root_doc_files(root):
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return []
+    return [path for path in entries
+            if path.is_file() and _is_doc_file(path)]
+
+
+def _docs_files(root):
+    docs = root / "docs"
+    if not docs.is_dir():
+        return []
+    files = []
+    for current, dirs, names in os.walk(docs):
+        dirs[:] = sorted(d for d in dirs
+                         if d not in SKIP_DIRS and not d.startswith("."))
+        for name in sorted(names):
+            path = Path(current) / name
+            if _is_doc_file(path):
+                files.append(path)
+    return files
+
+
+def _read_docs(paths):
     texts = []
     total = 0
-
-    def add(path):
-        nonlocal total
+    for path in paths:
         if len(texts) >= MAX_DOCS or total >= MAX_DOC_BYTES:
-            return
+            break
         text = _read_text(path)
-        if text:
-            texts.append(text)
-            total += len(text)
-
-    try:
-        root_files = sorted(root.iterdir())
-    except OSError:
-        root_files = []
-    for path in root_files:
-        if path.is_file() and path.suffix.lower() in (".md", ".txt", ".rst"):
-            add(path)
-    docs = root / "docs"
-    if docs.is_dir():
-        for current, dirs, files in os.walk(docs):
-            dirs[:] = sorted(d for d in dirs
-                             if d not in SKIP_DIRS and not d.startswith("."))
-            for name in sorted(files):
-                if Path(name).suffix.lower() in (".md", ".txt", ".rst"):
-                    add(Path(current) / name)
-                if len(texts) >= MAX_DOCS or total >= MAX_DOC_BYTES:
-                    break
-            if len(texts) >= MAX_DOCS or total >= MAX_DOC_BYTES:
-                break
+        if not text:
+            continue
+        texts.append(text)
+        total += len(text)
     return "\n".join(texts)
 
 
-def _package_manifests(root):
-    manifests = []
+def _documentation(root):
+    return _read_docs(_root_doc_files(root) + _docs_files(root))
+
+
+def _walk_sorted(root, max_depth):
     for current, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs
                          if d not in SKIP_DIRS and not d.startswith("."))
         depth = len(Path(current).relative_to(root).parts)
-        if depth >= 3:
+        if depth >= max_depth:
             dirs[:] = []
+        yield Path(current), sorted(files)
+
+
+def _package_manifests(root):
+    manifests = []
+    for current, files in _walk_sorted(root, 2):
         if "package.json" in files:
-            manifests.append(Path(current) / "package.json")
+            manifests.append(current / "package.json")
     return manifests
 
 
@@ -107,89 +123,111 @@ def _package_manager(package_dir):
     return None
 
 
+def _executable_candidate(root, root_resolved, current, name, corpus_lower):
+    if not _is_sonar_local(name):
+        return None
+    path = current / name
+    if not _inside(root_resolved, path.resolve()):
+        return None
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return None
+    relative = path.relative_to(root).as_posix()
+    if (relative.lower() not in corpus_lower
+            and name.lower() not in corpus_lower):
+        return None
+    return {
+        "kind": "executable",
+        "path": relative,
+        "documented": True,
+    }
+
+
 def _executable_candidates(root, corpus_lower):
+    root_resolved = root.resolve()
     candidates = []
-    for current, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs
-                         if d not in SKIP_DIRS and not d.startswith("."))
-        depth = len(Path(current).relative_to(root).parts)
-        if depth >= 4:
-            dirs[:] = []
-        for name in sorted(files):
-            if not _is_sonar_local(name):
-                continue
-            path = Path(current) / name
-            resolved = path.resolve()
-            if not _inside(root.resolve(), resolved):
-                continue
-            if path.is_symlink() and not _inside(root.resolve(), resolved):
-                continue
-            if not path.is_file() or not os.access(path, os.X_OK):
-                continue
-            relative = path.relative_to(root).as_posix()
-            if (relative.lower() not in corpus_lower
-                    and name.lower() not in corpus_lower):
-                continue
-            candidates.append({
-                "kind": "executable",
-                "path": relative,
-                "documented": True,
-            })
+    for current, files in _walk_sorted(root, 4):
+        for name in files:
+            candidate = _executable_candidate(
+                root, root_resolved, current, name, corpus_lower
+            )
+            if candidate is not None:
+                candidates.append(candidate)
     return candidates
+
+
+def _package_hint(manager, name):
+    if manager == "pnpm":
+        return f"pnpm {name}"
+    if manager == "npm":
+        return f"npm run {name}"
+    if manager == "yarn":
+        return f"yarn {name}"
+    if manager == "bun":
+        return f"bun run {name}"
+    return None
+
+
+def _script_candidates(package_rel, scripts, manager):
+    candidates = []
+    for name, command in sorted(scripts.items()):
+        if not isinstance(name, str) or not isinstance(command, str):
+            continue
+        if not (_is_sonar_local(name) or _is_sonar_local(command)):
+            continue
+        candidates.append({
+            "kind": "package-script",
+            "package": package_rel,
+            "script": name,
+            "packageManager": manager,
+            "commandHint": _package_hint(manager, name),
+            "documented": True,
+        })
+    return candidates
+
+
+def _manifest_candidates(root, manifest):
+    text = _read_text(manifest)
+    if not text:
+        return []
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return []
+    scripts = document.get("scripts") if isinstance(document, dict) else None
+    if not isinstance(scripts, dict):
+        return []
+    package_dir = manifest.parent
+    return _script_candidates(
+        package_dir.relative_to(root).as_posix(),
+        scripts,
+        _package_manager(package_dir),
+    )
 
 
 def _package_candidates(root):
     candidates = []
     for manifest in _package_manifests(root):
-        text = _read_text(manifest)
-        if not text:
-            continue
-        try:
-            document = json.loads(text)
-        except ValueError:
-            continue
-        scripts = document.get("scripts") if isinstance(document, dict) else None
-        if not isinstance(scripts, dict):
-            continue
-        package_dir = manifest.parent
-        package_rel = package_dir.relative_to(root).as_posix()
-        manager = _package_manager(package_dir)
-        for name, command in sorted(scripts.items()):
-            if not isinstance(name, str) or not isinstance(command, str):
-                continue
-            if not (_is_sonar_local(name) or _is_sonar_local(command)):
-                continue
-            hint = None
-            if manager == "pnpm":
-                hint = f"pnpm {name}"
-            elif manager == "npm":
-                hint = f"npm run {name}"
-            elif manager == "yarn":
-                hint = f"yarn {name}"
-            elif manager == "bun":
-                hint = f"bun run {name}"
-            candidates.append({
-                "kind": "package-script",
-                "package": package_rel,
-                "script": name,
-                "packageManager": manager,
-                "commandHint": hint,
-                "documented": True,
-            })
+        candidates.extend(_manifest_candidates(root, manifest))
     return candidates
 
 
-def _explicit_candidate(root, entry_point, corpus_lower):
+def _safe_entry_path(entry_point):
     if not entry_point or not isinstance(entry_point, str):
-        return None, "entry point is required"
-    if (entry_point.startswith("/") or "\\" in entry_point
-            or entry_point in (".", "..")
-            or any(part in ("", ".", "..")
-                   for part in entry_point.split("/"))):
-        return None, "entry point must be a clean repository-relative path"
+        return "entry point is required"
+    if entry_point.startswith("/") or "\\" in entry_point:
+        return "entry point must be a clean repository-relative path"
+    parts = entry_point.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return "entry point must be a clean repository-relative path"
+    return None
+
+
+def _explicit_candidate(root, entry_point, corpus_lower):
+    path_error = _safe_entry_path(entry_point)
+    if path_error:
+        return None, path_error
     path = root / entry_point
-    resolved = path.resolve()
-    if not _inside(root.resolve(), resolved):
+    if not _inside(root.resolve(), path.resolve()):
         return None, "entry point resolves outside the repository"
     if not path.is_file():
         return None, f"entry point does not exist: {entry_point}"
@@ -205,37 +243,19 @@ def _explicit_candidate(root, entry_point, corpus_lower):
     }, None
 
 
-def discover(repo_root, entry_point=None):
-    root = Path(repo_root).resolve()
-    if not root.is_dir():
-        return {
-            "repoRoot": str(root),
-            "status": "unsupported",
-            "reason": "repository root does not exist or is not a directory",
-            "runner": None,
-            "candidates": [],
-            "fallback": FALLBACK,
-            "exitCode": 2,
-        }
-    corpus = _documentation(root).lower()
-    candidates = []
-    if entry_point is not None:
-        candidate, error = _explicit_candidate(root, entry_point, corpus)
-        if error:
-            return {
-                "repoRoot": str(root),
-                "status": "unsupported",
-                "reason": error,
-                "runner": None,
-                "candidates": [],
-                "fallback": FALLBACK,
-                "exitCode": 2,
-            }
-        candidates.append(candidate)
-    else:
-        candidates.extend(_executable_candidates(root, corpus))
-        candidates.extend(_package_candidates(root))
+def _unsupported(root, reason):
+    return {
+        "repoRoot": str(root),
+        "status": "unsupported",
+        "reason": reason,
+        "runner": None,
+        "candidates": [],
+        "fallback": FALLBACK,
+        "exitCode": 2,
+    }
 
+
+def _unique_candidates(candidates):
     unique = []
     seen = set()
     for candidate in candidates:
@@ -243,21 +263,35 @@ def discover(repo_root, entry_point=None):
         if marker not in seen:
             seen.add(marker)
             unique.append(candidate)
+    return unique
+
+
+def discover(repo_root, entry_point=None):
+    root = Path(repo_root).resolve()
+    if not root.is_dir():
+        return _unsupported(
+            root, "repository root does not exist or is not a directory"
+        )
+    corpus = _documentation(root).lower()
+    if entry_point is not None:
+        candidate, error = _explicit_candidate(root, entry_point, corpus)
+        if error:
+            return _unsupported(root, error)
+        candidates = [candidate]
+    else:
+        candidates = _executable_candidates(root, corpus)
+        candidates.extend(_package_candidates(root))
+    unique = _unique_candidates(candidates)
     if not unique:
-        return {
-            "repoRoot": str(root),
-            "status": "unsupported",
-            "reason": "no documented repository-local Sonar preflight runner found",
-            "runner": None,
-            "candidates": [],
-            "fallback": FALLBACK,
-            "exitCode": 2,
-        }
+        return _unsupported(
+            root, "no documented repository-local Sonar preflight runner found"
+        )
     if len(unique) > 1:
         return {
             "repoRoot": str(root),
             "status": "ambiguous",
-            "reason": "multiple documented local Sonar candidates found; inspect repository instructions before choosing",
+            "reason": "multiple documented local Sonar candidates found; "
+                      "inspect repository instructions before choosing",
             "runner": None,
             "candidates": unique,
             "fallback": FALLBACK,

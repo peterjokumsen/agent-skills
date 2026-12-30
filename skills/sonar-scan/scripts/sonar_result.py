@@ -174,8 +174,7 @@ def _enum(value, allowed, where):
     return value
 
 
-def validate_result(value):
-    """Validate the versioned result schema and core semantic invariants."""
+def _validate_identity(value):
     if not isinstance(value, dict):
         _schema_error("result must be a JSON object")
     if "schemaVersion" not in value or "contract" not in value:
@@ -189,8 +188,151 @@ def validate_result(value):
     if value.get("contract") != CONTRACT:
         raise ContractError(
             "unsupported-contract",
-            f"Unsupported contract {value.get('contract')!r}; expected {CONTRACT!r}",
+            f"Unsupported contract {value.get('contract')!r}; "
+            f"expected {CONTRACT!r}",
         )
+
+
+def _validate_generated_at(value):
+    generated_at = _string(value, "generatedAt")
+    try:
+        parsed = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
+    except ValueError:
+        _schema_error("generatedAt must be an RFC 3339 date-time")
+    if parsed.tzinfo is None:
+        _schema_error("generatedAt must be an RFC 3339 date-time")
+
+
+def _validate_string_fields(item, keys, where):
+    for key in keys:
+        _string(item[key], f"{where}.{key}")
+
+
+def _validate_bool_fields(item, keys, where):
+    for key in keys:
+        _boolean(item[key], f"{where}.{key}")
+
+
+def _validate_candidate(value):
+    candidate = _exact_keys(value, CANDIDATE_KEYS, "candidate")
+    _string(candidate["commitSha"], "candidate.commitSha")
+    _string(candidate["branch"], "candidate.branch")
+    _boolean(candidate["clean"], "candidate.clean")
+    baseline = _exact_keys(candidate["baseline"], BASELINE_KEYS,
+                           "candidate.baseline")
+    _validate_string_fields(baseline, BASELINE_KEYS, "candidate.baseline")
+
+
+def _validate_project(value):
+    project = _exact_keys(value, PROJECT_KEYS, "project")
+    _validate_string_fields(project, PROJECT_KEYS, "project")
+
+
+def _validate_submission(value):
+    submission = _exact_keys(value, SUBMISSION_KEYS, "submission")
+    _validate_bool_fields(submission, SUBMISSION_KEYS, "submission")
+
+
+def _validate_report(value, where):
+    report = _exact_keys(value, REPORT_KEYS, where)
+    _enum(report["language"], LANGUAGES, f"{where}.language")
+    _string(report["path"], f"{where}.path")
+    _enum(report["status"], REPORT_STATES, f"{where}.status")
+    _integer(report["bytes"], f"{where}.bytes", minimum=0)
+    sha = _string(report["sha256"], f"{where}.sha256")
+    if not (sha == "" or SHA256.fullmatch(sha)):
+        _schema_error(f"{where}.sha256 must be empty or a lowercase SHA-256")
+
+
+def _validate_scope(value):
+    scope = _exact_keys(value, SCOPE_KEYS, "scope")
+    _enum(scope["coverage"], COVERAGE_STATES, "scope.coverage")
+    for index, report in enumerate(_array(scope["reports"],
+                                          "scope.reports")):
+        _validate_report(report, f"scope.reports[{index}]")
+
+
+def _validate_task(value):
+    if value is None:
+        return
+    task = _exact_keys(value, TASK_KEYS, "task")
+    _validate_string_fields(task, TASK_KEYS, "task")
+
+
+def _validate_condition(value, where):
+    condition = _exact_keys(value, CONDITION_KEYS, where)
+    _validate_string_fields(condition, CONDITION_KEYS, where)
+
+
+def _validate_gate(value):
+    gate = _exact_keys(value, GATE_KEYS, "gate")
+    _enum(gate["status"], GATE_STATES, "gate.status")
+    _string(gate["rawStatus"], "gate.rawStatus")
+    for index, condition in enumerate(_array(gate["conditions"],
+                                             "gate.conditions")):
+        _validate_condition(condition, f"gate.conditions[{index}]")
+
+
+def _validate_impact(value, where):
+    impact = _exact_keys(value, IMPACT_KEYS, where)
+    _validate_string_fields(impact, IMPACT_KEYS, where)
+
+
+def _validate_finding(value, where):
+    finding = _exact_keys(value, FINDING_KEYS, where,
+                          optional=("impacts",))
+    _validate_string_fields(finding, ("key", "rule", "file", "message", "link"),
+                            where)
+    _enum(finding["type"], FINDING_TYPES, f"{where}.type")
+    _enum(finding["severity"], SEVERITIES, f"{where}.severity")
+    if finding["line"] is not None:
+        _integer(finding["line"], f"{where}.line", minimum=1)
+    if "impacts" not in finding:
+        return
+    for index, impact in enumerate(_array(finding["impacts"],
+                                          f"{where}.impacts")):
+        _validate_impact(impact, f"{where}.impacts[{index}]")
+
+
+def _validate_findings(value):
+    _enum(value["findingsStatus"], FINDINGS_STATES, "findingsStatus")
+    findings_total = _integer(value["findingsTotal"], "findingsTotal",
+                              minimum=0)
+    findings = _array(value["findings"], "findings")
+    if findings_total != len(findings):
+        raise ContractError(
+            "findings-total-mismatch",
+            f"findingsTotal {findings_total} does not match "
+            f"{len(findings)} findings",
+        )
+    for index, finding in enumerate(findings):
+        _validate_finding(finding, f"findings[{index}]")
+
+
+def _validate_diagnostic(value, where):
+    diagnostic = _exact_keys(value, DIAGNOSTIC_KEYS, where)
+    _string(diagnostic["code"], f"{where}.code")
+    _enum(diagnostic["severity"], DIAGNOSTIC_SEVERITIES,
+          f"{where}.severity")
+    _string(diagnostic["message"], f"{where}.message")
+
+
+def _validate_diagnostics(value):
+    for index, diagnostic in enumerate(_array(value, "diagnostics")):
+        _validate_diagnostic(diagnostic, f"diagnostics[{index}]")
+
+
+def _validate_limitations(value):
+    limitations = _array(value, "limitations")
+    if not limitations:
+        _schema_error("limitations must disclose advisory semantics")
+    for index, limitation in enumerate(limitations):
+        _string(limitation, f"limitations[{index}]")
+
+
+def validate_result(value):
+    """Validate the versioned result schema and core semantic invariants."""
+    _validate_identity(value)
     _exact_keys(value, TOP_LEVEL, "result")
     _enum(value["mode"], MODES, "mode")
     _enum(value["status"], set(STATUS_EXIT), "status")
@@ -201,102 +343,16 @@ def validate_result(value):
         )
     if value["advisory"] is not True:
         _schema_error("advisory must be true")
-    generated_at = _string(value["generatedAt"], "generatedAt")
-    try:
-        parsed = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            raise ValueError("timezone is required")
-    except ValueError:
-        _schema_error("generatedAt must be an RFC 3339 date-time")
-
-    candidate = _exact_keys(value["candidate"], CANDIDATE_KEYS, "candidate")
-    _string(candidate["commitSha"], "candidate.commitSha")
-    _string(candidate["branch"], "candidate.branch")
-    _boolean(candidate["clean"], "candidate.clean")
-    baseline = _exact_keys(candidate["baseline"], BASELINE_KEYS,
-                           "candidate.baseline")
-    _string(baseline["branch"], "candidate.baseline.branch")
-    _string(baseline["commitSha"], "candidate.baseline.commitSha")
-
-    project = _exact_keys(value["project"], PROJECT_KEYS, "project")
-    for key in PROJECT_KEYS:
-        _string(project[key], f"project.{key}")
-
-    submission = _exact_keys(value["submission"], SUBMISSION_KEYS, "submission")
-    for key in SUBMISSION_KEYS:
-        _boolean(submission[key], f"submission.{key}")
-
-    scope = _exact_keys(value["scope"], SCOPE_KEYS, "scope")
-    _enum(scope["coverage"], COVERAGE_STATES, "scope.coverage")
-    for index, raw_report in enumerate(_array(scope["reports"],
-                                              "scope.reports")):
-        where = f"scope.reports[{index}]"
-        report = _exact_keys(raw_report, REPORT_KEYS, where)
-        _enum(report["language"], LANGUAGES, f"{where}.language")
-        _string(report["path"], f"{where}.path")
-        _enum(report["status"], REPORT_STATES, f"{where}.status")
-        _integer(report["bytes"], f"{where}.bytes", minimum=0)
-        sha = _string(report["sha256"], f"{where}.sha256")
-        if not (sha == "" or SHA256.fullmatch(sha)):
-            _schema_error(f"{where}.sha256 must be empty or a lowercase SHA-256")
-
-    task = value["task"]
-    if task is not None:
-        task = _exact_keys(task, TASK_KEYS, "task")
-        for key in TASK_KEYS:
-            _string(task[key], f"task.{key}")
-
-    gate = _exact_keys(value["gate"], GATE_KEYS, "gate")
-    _enum(gate["status"], GATE_STATES, "gate.status")
-    _string(gate["rawStatus"], "gate.rawStatus")
-    for index, raw_condition in enumerate(_array(gate["conditions"],
-                                                 "gate.conditions")):
-        where = f"gate.conditions[{index}]"
-        condition = _exact_keys(raw_condition, CONDITION_KEYS, where)
-        for key in CONDITION_KEYS:
-            _string(condition[key], f"{where}.{key}")
-
-    _enum(value["findingsStatus"], FINDINGS_STATES, "findingsStatus")
-    findings_total = _integer(value["findingsTotal"], "findingsTotal",
-                              minimum=0)
-    findings = _array(value["findings"], "findings")
-    if findings_total != len(findings):
-        raise ContractError(
-            "findings-total-mismatch",
-            f"findingsTotal {findings_total} does not match {len(findings)} findings",
-        )
-    for index, raw_finding in enumerate(findings):
-        where = f"findings[{index}]"
-        finding = _exact_keys(raw_finding, FINDING_KEYS, where,
-                              optional=("impacts",))
-        for key in ("key", "rule", "file", "message", "link"):
-            _string(finding[key], f"{where}.{key}")
-        _enum(finding["type"], FINDING_TYPES, f"{where}.type")
-        _enum(finding["severity"], SEVERITIES, f"{where}.severity")
-        if finding["line"] is not None:
-            _integer(finding["line"], f"{where}.line", minimum=1)
-        if "impacts" in finding:
-            for impact_index, raw_impact in enumerate(
-                    _array(finding["impacts"], f"{where}.impacts")):
-                impact_where = f"{where}.impacts[{impact_index}]"
-                impact = _exact_keys(raw_impact, IMPACT_KEYS, impact_where)
-                for key in IMPACT_KEYS:
-                    _string(impact[key], f"{impact_where}.{key}")
-
-    for index, raw_diagnostic in enumerate(
-            _array(value["diagnostics"], "diagnostics")):
-        where = f"diagnostics[{index}]"
-        diagnostic = _exact_keys(raw_diagnostic, DIAGNOSTIC_KEYS, where)
-        _string(diagnostic["code"], f"{where}.code")
-        _enum(diagnostic["severity"], DIAGNOSTIC_SEVERITIES,
-              f"{where}.severity")
-        _string(diagnostic["message"], f"{where}.message")
-
-    limitations = _array(value["limitations"], "limitations")
-    if not limitations:
-        _schema_error("limitations must disclose advisory semantics")
-    for index, limitation in enumerate(limitations):
-        _string(limitation, f"limitations[{index}]")
+    _validate_generated_at(value["generatedAt"])
+    _validate_candidate(value["candidate"])
+    _validate_project(value["project"])
+    _validate_submission(value["submission"])
+    _validate_scope(value["scope"])
+    _validate_task(value["task"])
+    _validate_gate(value["gate"])
+    _validate_findings(value)
+    _validate_diagnostics(value["diagnostics"])
+    _validate_limitations(value["limitations"])
     return value
 
 
@@ -368,34 +424,38 @@ def validate_target(prefix, target, candidate_sha):
     return None
 
 
+def _report_issues(report, seen):
+    issues = []
+    language = report["language"]
+    if language in seen:
+        issues.append(f"duplicate {language} coverage report")
+    seen.add(language)
+    if not _safe_relative_path(report["path"]):
+        issues.append(f"{language} coverage path is unsafe")
+    if report["status"] != "available":
+        issues.append(f"{language} coverage is {report['status']}")
+    elif report["bytes"] <= 0:
+        issues.append(f"{language} coverage is empty")
+    if (report["status"] == "available"
+            and not SHA256.fullmatch(report["sha256"])):
+        issues.append(f"{language} coverage digest is invalid")
+    return issues
+
+
 def _coverage_state(scope):
     issues = []
+    seen = set()
     reports = scope["reports"]
-    by_language = {}
     for report in reports:
-        language = report["language"]
-        if language in by_language:
-            issues.append(f"duplicate {language} coverage report")
-        by_language[language] = report
-        if not _safe_relative_path(report["path"]):
-            issues.append(f"{language} coverage path is unsafe")
-        if report["status"] != "available":
-            issues.append(f"{language} coverage is {report['status']}")
-        elif report["bytes"] <= 0:
-            issues.append(f"{language} coverage is empty")
-        if (report["status"] == "available"
-                and not SHA256.fullmatch(report["sha256"])):
-            issues.append(f"{language} coverage digest is invalid")
+        issues.extend(_report_issues(report, seen))
     if scope["coverage"] != "full":
         issues.append(f"declared coverage scope is {scope['coverage']}, not full")
-    if set(by_language) != LANGUAGES:
-        missing = sorted(LANGUAGES - set(by_language))
-        if missing:
-            issues.append(f"missing declared coverage for: {', '.join(missing)}")
+    missing = sorted(LANGUAGES - seen)
+    if missing:
+        issues.append(f"missing declared coverage for: {', '.join(missing)}")
     if len(reports) != len(LANGUAGES):
         issues.append("declared full coverage must contain one report per language")
-    complete = not issues
-    return complete, issues
+    return not issues, issues
 
 
 def remediation_decision(classification, finding_count, attempts_used,
@@ -479,25 +539,10 @@ def _expected_map(options):
     }
 
 
-def evaluate_result(data, expected=None, runner_exit_code=None,
-                    fix_attempts=None, max_fix_attempts=None):
-    """Validate and evaluate a result document into an advisory report."""
-    validate_result(data)
-    expected = expected or {}
-    issues = {"invalid": [], "blocked": [], "unavailable": []}
-
-    def add(kind, code, message):
-        issues[kind].append({"code": code, "message": _redact(message)})
-
-    status = data["status"]
-    mode = data["mode"]
+def _check_exit_and_provenance(data, expected, runner_exit_code, add):
     candidate = data["candidate"]
     baseline = candidate["baseline"]
     project = data["project"]
-    submission = data["submission"]
-    coverage_complete, coverage_issues = _coverage_state(data["scope"])
-    pass_like = status in ("passed", "gate-failed", "findings")
-
     if runner_exit_code is not None and runner_exit_code != data["exitCode"]:
         add(
             "invalid",
@@ -505,7 +550,6 @@ def evaluate_result(data, expected=None, runner_exit_code=None,
             f"runner exited {runner_exit_code} but result exitCode is "
             f"{data['exitCode']}",
         )
-
     commit_valid = SHA40.fullmatch(candidate["commitSha"]) is not None
     baseline_valid = SHA40.fullmatch(baseline["commitSha"]) is not None
     expected_commit = expected.get("commit")
@@ -533,94 +577,196 @@ def evaluate_result(data, expected=None, runner_exit_code=None,
                 "provenance-mismatch",
                 f"result {label} {actual!r} does not match expected {wanted!r}",
             )
+    return commit_valid, baseline_valid
 
+
+def _check_candidate_fields(data, commit_valid, baseline_valid, pass_like,
+                            add):
+    candidate = data["candidate"]
+    baseline = candidate["baseline"]
+    project = data["project"]
     if not candidate["clean"] and pass_like:
         add("blocked", "dirty-candidate",
             "passed analysis cannot use a dirty working tree")
-    if pass_like:
-        if not commit_valid:
-            add("blocked", "candidate-invalid",
-                "candidate commit SHA must be a lowercase 40-character SHA")
-        if not baseline_valid:
-            add("blocked", "candidate-invalid",
-                "baseline commit SHA must be a lowercase 40-character SHA")
-        if not candidate["branch"].strip() or not baseline["branch"].strip():
-            add("blocked", "candidate-invalid",
-                "candidate and baseline branches are required")
-        if not _safe_http_url(project["hostUrl"]):
-            add("unavailable", "host-invalid",
-                "project hostUrl must be an absolute http(s) URL without credentials")
-        if not project["key"].strip() or not project["organization"].strip():
-            add("blocked", "project-invalid",
-                "project key and organization are required")
+    if not pass_like:
+        return
+    if not commit_valid:
+        add("blocked", "candidate-invalid",
+            "candidate commit SHA must be a lowercase 40-character SHA")
+    if not baseline_valid:
+        add("blocked", "candidate-invalid",
+            "baseline commit SHA must be a lowercase 40-character SHA")
+    if not candidate["branch"].strip() or not baseline["branch"].strip():
+        add("blocked", "candidate-invalid",
+            "candidate and baseline branches are required")
+    if not _safe_http_url(project["hostUrl"]):
+        add("unavailable", "host-invalid",
+            "project hostUrl must be an absolute http(s) URL without credentials")
+    if not project["key"].strip() or not project["organization"].strip():
+        add("blocked", "project-invalid",
+            "project key and organization are required")
 
+
+def _check_target(data, pass_like, add):
+    project = data["project"]
     target = project["targetBranch"]
-    if target or pass_like:
-        target_error = validate_target(
-            project["namespacePrefix"], target, candidate["commitSha"]
-        )
-        if target_error:
-            add("blocked", "unsafe-target", target_error)
+    if not (target or pass_like):
+        return
+    target_error = validate_target(
+        project["namespacePrefix"], target, data["candidate"]["commitSha"]
+    )
+    if target_error:
+        add("blocked", "unsafe-target", target_error)
 
-    if not coverage_complete:
-        for issue in coverage_issues:
-            add("unavailable", "coverage-incomplete", issue)
 
-    if mode == "preflight":
-        if status in ("gate-failed", "findings"):
-            add("invalid", "preflight-inconsistent",
-                "preflight result cannot claim an analysis gate or findings")
-        if status == "passed":
-            if submission["requested"] or submission["uploadAttempted"]:
-                add("invalid", "preflight-inconsistent",
-                    "preflight result must not request or attempt upload")
-            if data["task"] is not None:
-                add("invalid", "preflight-inconsistent",
-                    "preflight result must not contain an analysis task")
-            if data["gate"]["status"] != "not-evaluated":
-                add("invalid", "preflight-inconsistent",
-                    "preflight result cannot evaluate a quality gate")
-            if (data["findingsStatus"] != "not-evaluated"
-                    or data["findingsTotal"] != 0):
-                add("invalid", "preflight-inconsistent",
-                    "preflight result cannot evaluate analyzer findings")
+def _check_preflight_mode(data, status, add):
+    if status in ("gate-failed", "findings"):
+        add("invalid", "preflight-inconsistent",
+            "preflight result cannot claim an analysis gate or findings")
+    if status != "passed":
+        return
+    submission = data["submission"]
+    if submission["requested"] or submission["uploadAttempted"]:
+        add("invalid", "preflight-inconsistent",
+            "preflight result must not request or attempt upload")
+    if data["task"] is not None:
+        add("invalid", "preflight-inconsistent",
+            "preflight result must not contain an analysis task")
+    if data["gate"]["status"] != "not-evaluated":
+        add("invalid", "preflight-inconsistent",
+            "preflight result cannot evaluate a quality gate")
+    if (data["findingsStatus"] != "not-evaluated"
+            or data["findingsTotal"] != 0):
+        add("invalid", "preflight-inconsistent",
+            "preflight result cannot evaluate analyzer findings")
+
+
+def _check_submit_submission(data, add):
+    submission = data["submission"]
+    if not (submission["requested"] and submission["uploadAttempted"]
+            and submission["authConfigured"]):
+        add("unavailable", "submission-inconsistent",
+            "submitted analysis lacks requested/attempted/authenticated evidence")
+    task = data["task"]
+    if (task is None or not task["id"].strip()
+            or not task["analysisId"].strip()
+            or task["status"].upper() != "SUCCESS"):
+        add("unavailable", "task-evidence-missing",
+            "submitted analysis lacks a successful exact task/analysis id")
+
+
+def _check_submit_passed(data, add):
+    if data["gate"]["status"] != "passed":
+        add("unavailable", "gate-evidence-inconsistent",
+            "passed analysis requires a passing quality gate")
+    if (data["findingsStatus"] != "available"
+            or data["findingsTotal"] != 0):
+        add("unavailable", "findings-evidence-inconsistent",
+            "passed analysis requires available findings with total 0")
+
+
+def _check_submit_findings(data, add):
+    if data["gate"]["status"] != "passed":
+        add("unavailable", "gate-evidence-inconsistent",
+            "findings status requires a passing quality gate")
+    if (data["findingsStatus"] != "available"
+            or data["findingsTotal"] <= 0
+            or not data["findings"]):
+        add("unavailable", "findings-evidence-inconsistent",
+            "findings status requires available nonempty findings")
+
+
+def _check_submit_gate_failed(data, add):
+    if data["gate"]["status"] not in ("failed", "warning"):
+        add("unavailable", "gate-evidence-inconsistent",
+            "gate-failed status requires failed or warning gate evidence")
+    if data["findingsStatus"] != "available":
+        add("unavailable", "findings-evidence-inconsistent",
+            "gate-failed status requires available findings evidence")
+
+
+def _check_submit_mode(data, status, add):
+    if status not in ("passed", "findings", "gate-failed"):
+        return
+    _check_submit_submission(data, add)
+    if status == "passed":
+        _check_submit_passed(data, add)
+    elif status == "findings":
+        _check_submit_findings(data, add)
     else:
-        if status in ("passed", "findings", "gate-failed"):
-            if not (submission["requested"] and submission["uploadAttempted"]
-                    and submission["authConfigured"]):
-                add("unavailable", "submission-inconsistent",
-                    "submitted analysis lacks requested/attempted/authenticated evidence")
-            task = data["task"]
-            if (task is None or not task["id"].strip()
-                    or not task["analysisId"].strip()
-                    or task["status"].upper() != "SUCCESS"):
-                add("unavailable", "task-evidence-missing",
-                    "submitted analysis lacks a successful exact task/analysis id")
-            if status == "passed":
-                if data["gate"]["status"] != "passed":
-                    add("unavailable", "gate-evidence-inconsistent",
-                        "passed analysis requires a passing quality gate")
-                if (data["findingsStatus"] != "available"
-                        or data["findingsTotal"] != 0):
-                    add("unavailable", "findings-evidence-inconsistent",
-                        "passed analysis requires available findings with total 0")
-            elif status == "findings":
-                if data["gate"]["status"] != "passed":
-                    add("unavailable", "gate-evidence-inconsistent",
-                        "findings status requires a passing quality gate")
-                if (data["findingsStatus"] != "available"
-                        or data["findingsTotal"] <= 0
-                        or not data["findings"]):
-                    add("unavailable", "findings-evidence-inconsistent",
-                        "findings status requires available nonempty findings")
-            elif status == "gate-failed":
-                if data["gate"]["status"] not in ("failed", "warning"):
-                    add("unavailable", "gate-evidence-inconsistent",
-                        "gate-failed status requires failed or warning gate evidence")
-                if data["findingsStatus"] != "available":
-                    add("unavailable", "findings-evidence-inconsistent",
-                        "gate-failed status requires available findings evidence")
+        _check_submit_gate_failed(data, add)
 
+
+def _collect_issues(data, expected, runner_exit_code):
+    issues = {"invalid": [], "blocked": [], "unavailable": []}
+
+    def add(kind, code, message):
+        issues[kind].append({"code": code, "message": _redact(message)})
+
+    status = data["status"]
+    mode = data["mode"]
+    pass_like = status in ("passed", "gate-failed", "findings")
+    coverage_complete, coverage_issues = _coverage_state(data["scope"])
+    for issue in coverage_issues:
+        add("unavailable", "coverage-incomplete", issue)
+    commit_valid, baseline_valid = _check_exit_and_provenance(
+        data, expected, runner_exit_code, add
+    )
+    _check_candidate_fields(data, commit_valid, baseline_valid, pass_like,
+                            add)
+    _check_target(data, pass_like, add)
+    if mode == "preflight":
+        _check_preflight_mode(data, status, add)
+    else:
+        _check_submit_mode(data, status, add)
+    return issues, coverage_complete
+
+
+def _add_unavailable_candidates(codes, consider):
+    if "stale-candidate" in codes:
+        consider("stale-candidate")
+    if "provenance-mismatch" in codes:
+        consider("provenance-mismatch")
+    if "coverage-incomplete" in codes:
+        consider("incomplete-coverage")
+    consider("unavailable")
+
+
+def _add_issue_candidates(issues, consider):
+    if issues["invalid"]:
+        consider("invalid")
+    blocked_codes = {item["code"] for item in issues["blocked"]}
+    if "unsafe-target" in blocked_codes:
+        consider("unsafe-target")
+    if blocked_codes - {"unsafe-target"}:
+        consider("blocked")
+    unavailable_codes = {item["code"] for item in issues["unavailable"]}
+    if unavailable_codes:
+        _add_unavailable_candidates(unavailable_codes, consider)
+
+
+def _status_candidate(status, mode, issues):
+    if status == "invalid":
+        return "invalid"
+    if status == "blocked":
+        return "blocked"
+    if status == "unavailable":
+        codes = {item["code"] for item in issues["unavailable"]}
+        if "coverage-incomplete" in codes:
+            return "incomplete-coverage"
+        return "unavailable"
+    if status == "gate-failed":
+        return "gate-failed"
+    if status == "findings":
+        return "findings"
+    if status != "passed":
+        return None
+    if any(issues.values()):
+        return None
+    return "preflight-ready" if mode == "preflight" else "analysis-passed"
+
+
+def _classify(status, mode, issues):
     candidates = []
 
     def consider(classification):
@@ -630,118 +776,108 @@ def evaluate_result(data, expected=None, runner_exit_code=None,
             classification,
         ))
 
-    if issues["invalid"]:
-        consider("invalid")
-    if issues["blocked"]:
-        if any(item["code"] == "unsafe-target" for item in issues["blocked"]):
-            consider("unsafe-target")
-        if any(item["code"] != "unsafe-target" for item in issues["blocked"]):
-            consider("blocked")
-    if issues["unavailable"]:
-        codes = {item["code"] for item in issues["unavailable"]}
-        if "stale-candidate" in codes:
-            consider("stale-candidate")
-        if "provenance-mismatch" in codes:
-            consider("provenance-mismatch")
-        if "coverage-incomplete" in codes:
-            consider("incomplete-coverage")
-        consider("unavailable")
-
-    if status == "invalid":
-        consider("invalid")
-    elif status == "blocked":
-        consider("blocked")
-    elif status == "unavailable":
-        if "coverage-incomplete" in {
-                item["code"] for item in issues["unavailable"]}:
-            consider("incomplete-coverage")
-        consider("unavailable")
-    elif status == "gate-failed":
-        consider("gate-failed")
-    elif status == "findings":
-        consider("findings")
-    elif status == "passed" and not any(issues.values()):
-        consider("preflight-ready" if mode == "preflight" else "analysis-passed")
-
+    _add_issue_candidates(issues, consider)
+    status_candidate = _status_candidate(status, mode, issues)
+    if status_candidate is not None:
+        consider(status_candidate)
     if not candidates:
         consider("unavailable")
-    classification = min(candidates, key=lambda item: (item[0], item[1]))[2]
-    exit_code = CLASS_EXIT[classification]
+    return min(candidates, key=lambda item: (item[0], item[1]))[2]
 
-    remediation = remediation_decision(
-        classification, data["findingsTotal"], fix_attempts, max_fix_attempts
-    )
-    if remediation and remediation["decision"] == "exhausted":
-        exit_code = 6
 
-    safe_findings = []
-    for finding in data["findings"]:
-        item = {
-            "key": finding["key"],
-            "rule": finding["rule"],
-            "type": finding["type"],
-            "severity": finding["severity"],
-            "file": finding["file"],
-            "line": finding["line"],
-            "message": _redact(finding["message"]),
-            "link": _safe_link(finding["link"]),
-            "location": (
-                f"{finding['file']}:{finding['line']}"
-                if finding["line"] is not None else finding["file"]
-            ),
-        }
-        if "impacts" in finding:
-            item["impacts"] = finding["impacts"]
-        safe_findings.append(item)
+def _safe_finding(finding):
+    line = finding["line"]
+    item = {
+        "key": finding["key"],
+        "rule": finding["rule"],
+        "type": finding["type"],
+        "severity": finding["severity"],
+        "file": finding["file"],
+        "line": line,
+        "message": _redact(finding["message"]),
+        "link": _safe_link(finding["link"]),
+        "location": f"{finding['file']}:{line}" if line is not None
+                    else finding["file"],
+    }
+    if "impacts" in finding:
+        item["impacts"] = finding["impacts"]
+    return item
 
-    diagnostics = [
+
+def _safe_findings(findings):
+    return [_safe_finding(finding) for finding in findings]
+
+
+def _safe_diagnostics(diagnostics):
+    return [
         {
             "code": item["code"],
             "severity": item["severity"],
             "message": _redact(item["message"]),
         }
-        for item in data["diagnostics"]
+        for item in diagnostics
     ]
+
+
+def _collect_reasons(issues):
     reasons = []
     for kind in ("invalid", "blocked", "unavailable"):
         for item in issues[kind]:
             reasons.append({"kind": kind, **item})
-    short_sha = candidate["commitSha"][:12] or "<unknown>"
-    branch = candidate["branch"] or "<unknown>"
-    target_name = project["targetBranch"] or "<none>"
-    gate = data["gate"]
+    return reasons
+
+
+def _classification_summary(classification, data, short_sha, branch,
+                            target_name, gate):
     if classification == "preflight-ready":
-        summary = (
+        return (
             f"Advisory preflight ready for {short_sha} on {branch} with full "
             "coverage; no cloud analysis ran."
         )
-    elif classification == "analysis-passed":
-        summary = (
+    if classification == "analysis-passed":
+        return (
             f"Advisory local analysis passed for {short_sha} on {branch} at "
             f"{target_name}; gate {gate['rawStatus'] or gate['status']}; "
             "0 findings. Not authoritative PR evidence."
         )
-    elif classification == "findings":
-        summary = (
+    if classification == "findings":
+        return (
             f"Advisory local analysis returned {data['findingsTotal']} "
             f"finding(s) for {short_sha} at {target_name}; gate {gate['status']}."
         )
-    elif classification == "gate-failed":
-        summary = (
+    if classification == "gate-failed":
+        return (
             f"Advisory local quality gate {gate['rawStatus'] or gate['status']} "
             f"for {short_sha} at {target_name}; "
             f"{data['findingsTotal']} finding(s)."
         )
-    elif classification in ("blocked", "unsafe-target"):
-        detail = "; ".join(item["message"] for item in reasons[:3])
-        summary = f"Local Sonar preflight blocked for {short_sha}: {detail}"
-    else:
-        detail = "; ".join(item["message"] for item in reasons[:3])
+    return None
+
+
+def _detail_text(items):
+    return "; ".join(item["message"] for item in items[:3])
+
+
+def _report_summary(classification, data, reasons, diagnostics, remediation):
+    short_sha = data["candidate"]["commitSha"][:12] or "<unknown>"
+    branch = data["candidate"]["branch"] or "<unknown>"
+    target_name = data["project"]["targetBranch"] or "<none>"
+    gate = data["gate"]
+    summary = _classification_summary(
+        classification, data, short_sha, branch, target_name, gate
+    )
+    if summary is None and classification in ("blocked", "unsafe-target"):
+        summary = (
+            f"Local Sonar preflight blocked for {short_sha}: "
+            f"{_detail_text(reasons)}"
+        )
+    elif summary is None:
+        detail = _detail_text(reasons)
         if not detail:
-            detail = "; ".join(
-                f"{item['code']}: {item['message']}"
-                for item in diagnostics[:3]
-            ) or "no trustworthy local evidence"
+            detail = _detail_text([
+                {"message": f"{item['code']}: {item['message']}"}
+                for item in diagnostics
+            ]) or "no trustworthy local evidence"
         summary = (
             f"Local Sonar evidence {classification} for {short_sha}: {detail}. "
             "No pass is claimed."
@@ -751,8 +887,31 @@ def evaluate_result(data, expected=None, runner_exit_code=None,
             f" Remediation exhausted after {remediation['attemptsUsed']}/"
             f"{remediation['maxAttempts']} attempt(s)."
         )
+    return summary
 
-    report = {
+
+def evaluate_result(data, expected=None, runner_exit_code=None,
+                    fix_attempts=None, max_fix_attempts=None):
+    """Validate and evaluate a result document into an advisory report."""
+    validate_result(data)
+    expected = expected or {}
+    issues, coverage_complete = _collect_issues(
+        data, expected, runner_exit_code
+    )
+    classification = _classify(data["status"], data["mode"], issues)
+    exit_code = CLASS_EXIT[classification]
+    remediation = remediation_decision(
+        classification, data["findingsTotal"], fix_attempts, max_fix_attempts
+    )
+    if remediation and remediation["decision"] == "exhausted":
+        exit_code = 6
+    safe_findings = _safe_findings(data["findings"])
+    diagnostics = _safe_diagnostics(data["diagnostics"])
+    reasons = _collect_reasons(issues)
+    summary = _report_summary(
+        classification, data, reasons, diagnostics, remediation
+    )
+    return {
         "adapter": {
             "name": "sonar-scan",
             "contract": CONTRACT,
@@ -763,8 +922,8 @@ def evaluate_result(data, expected=None, runner_exit_code=None,
         "advisory": True,
         "authoritative": False,
         "classification": classification,
-        "status": status,
-        "resultStatus": status,
+        "status": data["status"],
+        "resultStatus": data["status"],
         "exitCode": exit_code,
         "resultExitCode": data["exitCode"],
         "runnerExitCode": runner_exit_code,
@@ -773,17 +932,17 @@ def evaluate_result(data, expected=None, runner_exit_code=None,
             else runner_exit_code == data["exitCode"]
         ),
         "summary": summary,
-        "mode": mode,
-        "candidate": candidate,
-        "project": project,
-        "submission": submission,
+        "mode": data["mode"],
+        "candidate": data["candidate"],
+        "project": data["project"],
+        "submission": data["submission"],
         "scope": {
             "coverage": data["scope"]["coverage"],
             "complete": coverage_complete,
             "reports": data["scope"]["reports"],
         },
         "task": data["task"],
-        "gate": gate,
+        "gate": data["gate"],
         "findingsStatus": data["findingsStatus"],
         "findingsTotal": data["findingsTotal"],
         "findings": safe_findings,
@@ -792,36 +951,79 @@ def evaluate_result(data, expected=None, runner_exit_code=None,
         "limitations": [_redact(item) for item in data["limitations"]],
         "remediation": remediation,
     }
-    return report
 
 
-def _read_result(path):
+MAX_RESULT_BYTES = 5 * 1024 * 1024
+
+
+def _inside(root, path):
     try:
-        if path == "-":
-            raw = sys.stdin.read()
-        else:
-            file_path = Path(path)
-            if file_path.stat().st_size > 5 * 1024 * 1024:
-                raise ContractError("result-too-large",
-                                    "result JSON exceeds 5 MiB")
-            raw = file_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise ContractError("result-missing",
-                            f"result file not found: {path}") from None
-    except (OSError, UnicodeError) as error:
-        raise ContractError("result-unreadable",
-                            f"could not read result: {error}") from None
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_result_path(repo_root, result_path):
+    root = Path(repo_root).resolve()
+    if not root.is_dir():
+        raise ContractError(
+            "repo-root-invalid",
+            f"repository root is not a directory: {repo_root}",
+        )
+    candidate = Path(result_path)
+    if ".." in candidate.parts:
+        raise ContractError(
+            "unsafe-result-path",
+            "result path must not traverse parent directories",
+        )
+    resolved = (candidate if candidate.is_absolute()
+                else root / candidate).resolve()
+    if not _inside(root, resolved):
+        raise ContractError(
+            "unsafe-result-path",
+            "result path must stay within the repository root",
+        )
+    return resolved
+
+
+def _read_json_file(path):
+    try:
+        if not path.is_file():
+            raise ContractError(
+                "result-missing", f"result file not found: {path.name}"
+            )
+        if path.stat().st_size > MAX_RESULT_BYTES:
+            raise ContractError(
+                "result-too-large", "result JSON exceeds 5 MiB"
+            )
+        return path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ContractError(
+            "result-unreadable",
+            f"could not read result: {error.__class__.__name__}",
+        ) from None
+
+
+def _read_result(result_path, repo_root):
+    if result_path == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = _read_json_file(_resolve_result_path(repo_root, result_path))
     try:
         return json.loads(raw)
     except (ValueError, TypeError) as error:
-        raise ContractError("malformed-json",
-                            f"result is not valid JSON: {error}") from None
+        raise ContractError(
+            "malformed-json", f"result is not valid JSON: {error}"
+        ) from None
 
 
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--result", required=True,
-                        help="Result JSON path, or - for stdin")
+                        help="Result JSON path within --repo-root, or - for stdin")
+    parser.add_argument("--repo-root", default=".",
+                        help="Repository root containing the result path")
     parser.add_argument("--runner-exit-code", type=int)
     parser.add_argument("--expected-commit")
     parser.add_argument("--expected-branch")
@@ -847,7 +1049,7 @@ def main(argv=None):
         print(json.dumps(report, indent=2))
         return report["exitCode"]
     try:
-        data = _read_result(options.result)
+        data = _read_result(options.result, options.repo_root)
         report = evaluate_result(
             data,
             expected=_expected_map(options),

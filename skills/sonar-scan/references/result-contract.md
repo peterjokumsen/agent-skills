@@ -33,7 +33,7 @@ Credentials must never appear in arguments, results, diagnostics, logs or retain
 
 ## Validator and evaluator behavior
 
-`scripts/sonar_result.py` validates the full schema and semantic invariants without third-party dependencies. It fails closed on missing/bad JSON, unknown contract/version, wrong types or fields, inconsistent status/exit code, mismatched `findingsTotal`, and unsafe fields.
+`scripts/sonar_result.py` validates the full schema and semantic invariants without third-party dependencies. It fails closed on missing/bad JSON, unknown contract/version, wrong types or fields, inconsistent status/exit code, mismatched `findingsTotal`, and unsafe fields. The result path must stay within `--repo-root` (default current directory) or be supplied on stdin with `-`; absolute/relative escapes and parent traversal are rejected.
 
 It also checks:
 

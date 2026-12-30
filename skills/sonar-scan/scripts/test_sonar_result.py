@@ -139,7 +139,10 @@ def run_cli(data=None, args=(), env=None, raw=None):
         full_env = os.environ.copy()
         if env:
             full_env.update(env)
-        command = [sys.executable, str(SCRIPT), "--result", str(path), *args]
+        command = [
+            sys.executable, str(SCRIPT),
+            "--repo-root", temp, "--result", "result.json", *args,
+        ]
         completed = subprocess.run(
             command, capture_output=True, text=True, timeout=10, env=full_env
         )
@@ -231,14 +234,33 @@ class ResultEvaluationTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 1)
                 self.assertEqual(report["classification"], "invalid")
                 self.assertEqual(report["error"]["code"], code)
-        completed = subprocess.run(
-            [sys.executable, str(SCRIPT), "--result",
-             "/nonexistent/result.json"],
-            capture_output=True, text=True, timeout=10,
-        )
+        with tempfile.TemporaryDirectory() as temp:
+            completed = subprocess.run(
+                [sys.executable, str(SCRIPT), "--repo-root", temp,
+                 "--result", "missing.json"],
+                capture_output=True, text=True, timeout=10,
+            )
         report = json.loads(completed.stdout)
         self.assertEqual(completed.returncode, 1)
         self.assertEqual(report["error"]["code"], "result-missing")
+
+    def test_result_path_cannot_traverse_or_escape_repository_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            root.mkdir()
+            outside = Path(temp) / "outside.json"
+            outside.write_text(json.dumps(result()), encoding="utf-8")
+            for value in ("../outside.json", str(outside)):
+                with self.subTest(value=value):
+                    completed = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--repo-root", str(root),
+                         "--result", value],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    report = json.loads(completed.stdout)
+                    self.assertEqual(completed.returncode, 1)
+                    self.assertEqual(report["error"]["code"],
+                                     "unsafe-result-path")
 
     def test_unknown_contract_versions_or_names_are_rejected(self):
         for change in (

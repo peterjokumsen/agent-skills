@@ -32,7 +32,8 @@ Validate the runner result before summarizing it. Use the bundled evaluator with
 
 ```sh
 python3 <skill-dir>/scripts/sonar_result.py \
-  --result PATH_OR_DASH \
+  --repo-root . \
+  --result REPO_RELATIVE_PATH_OR_DASH \
   --runner-exit-code RUNNER_EXIT \
   --expected-commit CURRENT_SHA \
   --expected-branch CURRENT_BRANCH \
