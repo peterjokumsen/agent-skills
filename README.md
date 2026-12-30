@@ -83,6 +83,7 @@ Optional [OpenCode custom commands](https://opencode.ai/docs/commands/) provide 
 | [/monitor](commands/opencode/monitor.md) | Observe PR or stack checks without remediation. |
 | [/implement](commands/opencode/implement.md) | Implement scoped work and publish PRs without merging. |
 | [/cleanup](commands/opencode/cleanup.md) | Preview and confirm safe removal of unused worktrees and merged local branches. |
+| [/sonar](commands/opencode/sonar.md) | Run local Sonar preflight advisory validation; `--fix` enables bounded scoped remediation. |
 
 ### Install commands
 
@@ -124,6 +125,8 @@ With the manual fallback, review any overwrite prompts, including existing same-
 Run `/workflow` before implementing changes, or `/workflow apps/example` to focus the audit on a path. The report identifies applicable sources and precedence, an ordered runbook, evidence versus assumptions, conflicts and approval boundaries. It describes workflow commands without executing them; it cannot verify inaccessible instructions or predict future agent behavior.
 
 Run `/cleanup` to preview unused linked worktrees, merged local branches and stale Git metadata/remote-tracking refs. Confirm the exact plan before cleanup; current, protected, active, dirty and unverified candidates are retained. Squash/rebase merges without exact commit ancestry are skipped, and no remote branches are deleted.
+
+Run `/sonar` for a read-only local Sonar preflight when the active repository provides a documented native runner and versioned result contract. Results are advisory and never replace exact-head CI or Sonar checks. `/sonar --fix` explicitly allows bounded remediation of scoped findings; cloud upload requires explicit user authorization, a clean committed candidate, a safe isolated target and a developer-supplied environment token. Unsupported repositories or incompatible/missing runners report fallback guidance such as IDE Connected Mode or manual verification rather than claiming a pass.
 
 The templates select the built-in plan/build agents and avoid automatic shell expansion of diffs or arbitrary user input. Prompt restrictions are not a permission sandbox: configure OpenCode tool permissions separately. The offline suite validates the templates and skill references; it does not run an LLM or live deployment.
 
