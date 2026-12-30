@@ -130,6 +130,16 @@ Run `/sonar` for a read-only local Sonar preflight when the active repository pr
 
 The templates select the built-in plan/build agents and avoid automatic shell expansion of diffs or arbitrary user input. Prompt restrictions are not a permission sandbox: configure OpenCode tool permissions separately. The offline suite validates the templates and skill references; it does not run an LLM or live deployment.
 
+## Local Sonar preflight (optional)
+
+The `sonar-scan` skill and `/sonar` command orchestrate an optional repository-owned local Sonar preflight. They do not bundle a scanner, require a specific provider or paid subscription, or hardcode project, organization, host, credential, language or stack details. Discover the repository's documented native runner and versioned result contract before use; an unsupported repository or absent/incompatible runner is reported with fallback guidance rather than inventing a scan.
+
+- `/sonar` defaults to planning/read-only local preflight. Validate results, exit codes, schema/version, candidate provenance, safe isolated target and full coverage with `skills/sonar-scan/scripts/sonar_result.py`; distinguish advisory readiness, gate/finding outcomes, blocked policy, unavailable/stale/race/timeout evidence and incomplete coverage.
+- `/sonar --fix` explicitly authorizes bounded remediation of scoped actionable findings using repository conventions and tests. Preserve repository attempt budgets and limits, do not hide findings, change settings/exclusions/quality gates, weaken tests or edit unrelated code, and never push or create PRs from this command.
+- Cloud scan/upload is never implicit. It requires explicit user authorization, a clean committed candidate, an isolated target in the repository's reserved namespace and a developer-supplied environment credential (for example `SONAR_TOKEN` when documented by the repository, never passed as an argument or written to logs/results). Do not create projects, change settings or paid plans, target official main/PR analysis, look up credentials or run arbitrary fallback scans.
+- Missing credentials, rejected upload, unsupported repositories, unsafe targets, stale or partial evidence and timeouts are reported as blocked/unsupported/unavailable rather than passed. Use repository-documented fallback such as IDE Connected Mode or manual verification when local isolation is unavailable.
+- Local preflight is advisory only and never replaces authoritative exact-head CI/Sonar checks or human merge gates. `create-pr`, `stack-pr`, `/pr`, `/implement` and `/workflow` integrate it optionally without duplicate scans or making it a hard dependency. The `sonar-scan` skill and OpenCode command bundle keep independent release versioning (see [the release process](docs/releases.md)).
+
 ## Usage
 
 Ask your agent to:

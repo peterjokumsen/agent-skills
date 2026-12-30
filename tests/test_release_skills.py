@@ -186,6 +186,35 @@ class ReleasePlanningTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unpublished or draft tag"):
             self.plan()
 
+    def test_sonar_skill_and_command_bundle_version_independently(self):
+        skill_path = "skills/sonar-scan/SKILL.md"
+        command_path = "commands/opencode/sonar.md"
+        self.write(skill_path, "sonar")
+        self.write(command_path, "sonar")
+        candidate = self.commit("feat(skills): add sonar skill and command")
+        self.assertEqual(self.plan(), [
+            release.Release("opencode-commands", "opencode-commands/v1.0.0",
+                            candidate, None),
+            release.Release("sonar-scan", "sonar-scan/v1.0.0", candidate, None),
+        ])
+        release.git("tag", "opencode-commands/v1.0.0")
+        release.git("tag", "sonar-scan/v1.0.0")
+        published = {
+            "opencode-commands/v1.0.0": "published",
+            "sonar-scan/v1.0.0": "published",
+        }
+        self.write(skill_path, "sonar changed")
+        candidate = self.commit("fix(sonar-scan): refine guidance")
+        self.assertEqual(self.plan(published), [
+            release.Release("sonar-scan", "sonar-scan/v1.0.1", candidate,
+                            "sonar-scan/v1.0.0"),
+        ])
+        release.git("tag", "sonar-scan/v1.0.1")
+        published["sonar-scan/v1.0.1"] = "published"
+        self.write("README.md", "documentation only")
+        self.commit("docs: update README")
+        self.assertEqual(self.plan(published), [])
+
     def test_removed_bundle_is_not_released(self):
         path = "commands/opencode/review.md"
         self.write(path, "initial")

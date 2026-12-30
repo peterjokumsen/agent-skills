@@ -70,6 +70,34 @@ Before opening or updating a PR, review the complete diff for:
 
 Resolve actionable findings before requesting human review.
 
+## Optional local Sonar preflight
+
+- Discover a repository-documented local Sonar preflight
+  runner and versioned result contract from repository
+  instructions before relying on it. Do not hardcode project,
+  organization, host, credential, language or stack details
+  and never invent an arbitrary scanner command.
+- Default preflight is read-only/advisory. Cloud upload
+  requires explicit user authorization, a clean committed
+  candidate, a safe isolated target in the reserved
+  namespace and developer-supplied credentials through the
+  environment only. Never create projects, change settings,
+  exclusions, quality gates, plans or paid services, target
+  official main/pull-request analysis, search for credentials
+  or bypass owner approval.
+- Validate result schema/version, process exit status,
+  candidate provenance, target safety and coverage
+  completeness. Report blocked, unsupported, unavailable,
+  stale, timeout/race, incomplete-coverage and gate/finding
+  outcomes distinctly; missing evidence is never a pass.
+- If the repository is unsupported or the runner is
+  unavailable/incompatible, report the limitation and use a
+  documented fallback such as IDE Connected Mode or manual
+  verification. Local and IDE analysis never replace
+  authoritative exact-head CI/Sonar checks or human merge
+  gates; preserve existing remediation attempt budgets and do
+  not hide findings, weaken tests or widen scope.
+
 ## Delivery
 
 - Follow repository-specific issue, branch, commit, PR
