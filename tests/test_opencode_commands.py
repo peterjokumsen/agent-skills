@@ -13,9 +13,9 @@ AGENTS = {
     "sonar": "build",
 }
 SKILL_REFERENCES = {
-    "pr": {"create-pr", "stack-pr", "monitor-pr"},
+    "pr": {"create-pr", "stack-pr", "monitor-pr", "sonar-scan"},
     "monitor": {"monitor-pr"},
-    "implement": {"create-pr", "stack-pr", "monitor-pr"},
+    "implement": {"create-pr", "stack-pr", "monitor-pr", "sonar-scan"},
     "sonar": {"sonar-scan"},
 }
 
@@ -84,6 +84,21 @@ class OpenCodeCommandTests(unittest.TestCase):
         for safeguard in safeguards:
             with self.subTest(safeguard=safeguard):
                 self.assertIn(safeguard, body)
+
+    def test_workflow_commands_integrate_optional_preflight(self):
+        for name in ("pr", "implement"):
+            body = (COMMANDS / (name + ".md")).read_text(encoding="utf-8")
+            with self.subTest(command=name):
+                self.assertIn("optional repository-local Sonar preflight", body)
+                self.assertIn("advisory", body)
+                self.assertIn("duplicate scans", body)
+                self.assertIn("exact-head CI/Sonar", body)
+                self.assertIn("missing local evidence as a pass", body)
+        body = (COMMANDS / "workflow.md").read_text(encoding="utf-8")
+        self.assertIn("optional repository-local Sonar preflight", body)
+        self.assertIn("cloud-upload authorization", body)
+        self.assertIn("duplicate-scan avoidance", body)
+        self.assertIn("advisory versus authoritative exact-head evidence", body)
 
     def test_workflow_audit_report_contract(self):
         body = (COMMANDS / "workflow.md").read_text(encoding="utf-8")

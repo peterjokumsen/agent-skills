@@ -70,11 +70,42 @@ class SkillRoutingTests(unittest.TestCase):
         self.assertIn("preparation-only", stack)
         self.assertIn("Never merge, auto-merge, approve or bypass rulesets", stack)
 
-    def test_three_skills_in_install_guidance(self):
+    def test_sonar_skill_is_independent_and_integrated_optional(self):
+        skill = SKILLS / "sonar-scan"
+        for relative in (
+            "SKILL.md", "references/result-contract.md",
+            "references/repository-discovery.md", "scripts/sonar_result.py",
+            "scripts/discover_native.py", "agents/openai.yaml",
+            "assets/icon.svg",
+        ):
+            self.assertTrue((skill / relative).is_file(), relative)
+        self.assertIn("name: sonar-scan", read("skills/sonar-scan/SKILL.md"))
+        create = read("skills/create-pr/SKILL.md")
+        reference = read("skills/create-pr/references/repository-workflows.md")
+        stack = read("skills/stack-pr/SKILL.md")
+        global_guidance = read("docs/global-agents.md")
+        self.assertIn("sonar-scan", create)
+        self.assertIn("sonar-scan", reference)
+        for text in (create, reference, stack, global_guidance):
+            lower = text.lower()
+            self.assertIn("sonar", lower)
+            self.assertIn("advisory", lower)
+            self.assertIn("optional", lower)
+            self.assertIn("authoritative", lower)
+            self.assertIn("exact-head", lower)
+        self.assertIn("without duplicate scans", create.lower())
+        self.assertIn("never claim parity", create.lower())
+        self.assertIn("unsupported", reference.lower())
+        self.assertIn("Connected Mode", reference)
+        self.assertIn("attempt budget", stack.lower())
+
+    def test_skills_in_install_guidance(self):
         readme = read("README.md")
-        for name in ("create-pr", "monitor-pr", "stack-pr"):
+        for name in ("create-pr", "monitor-pr", "stack-pr", "sonar-scan"):
             self.assertIn(name, readme)
         self.assertIn("skills/stack-pr", readme)
+        self.assertIn("skills/sonar-scan", readme)
+        self.assertIn("Local Sonar preflight (optional)", readme)
 
 if __name__ == "__main__":
     unittest.main()
