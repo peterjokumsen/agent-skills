@@ -10,11 +10,13 @@ AGENTS = {
     "workflow": "plan",
     "affected": "build", "infra-check": "build", "pr": "build",
     "monitor": "build", "implement": "build", "cleanup": "build",
+    "sonar": "build",
 }
 SKILL_REFERENCES = {
     "pr": {"create-pr", "stack-pr", "monitor-pr"},
     "monitor": {"monitor-pr"},
     "implement": {"create-pr", "stack-pr", "monitor-pr"},
+    "sonar": {"sonar-scan"},
 }
 
 
@@ -45,13 +47,43 @@ class OpenCodeCommandTests(unittest.TestCase):
                 self.assertIn("AGENTS.md", body)
 
     def test_skill_routing_references_exist(self):
+        skill_names = sorted(
+            path.name for path in (ROOT / "skills").iterdir() if path.is_dir()
+        )
+        pattern = "|".join(re.escape(skill) for skill in skill_names)
         for name in AGENTS:
             body = (COMMANDS / (name + ".md")).read_text(encoding="utf-8")
-            references = set(re.findall(r"`([a-z]+-pr)`", body))
+            references = set(re.findall(rf"`({pattern})`", body))
             with self.subTest(command=name):
                 self.assertEqual(references, SKILL_REFERENCES.get(name, set()))
                 for skill in references:
                     self.assertTrue((ROOT / "skills" / skill / "SKILL.md").is_file())
+
+    def test_sonar_command_safety_contract(self):
+        body = (COMMANDS / "sonar.md").read_text(encoding="utf-8")
+        safeguards = (
+            "Default invocation is planning/read-only preflight",
+            "`--fix` explicitly authorizes bounded source remediation",
+            "Do not use `--submit` or any cloud upload unless the user explicitly authorizes",
+            "existing developer environment token",
+            "never as CLI arguments",
+            "do not perform credential lookup",
+            "Never create Sonar projects",
+            "settings/exclusions/quality gates/plans/paid services",
+            "official main or pull-request analysis",
+            "arbitrary fallback scans",
+            "Connected Mode or manual verification",
+            "Never claim a pass",
+            "Do not hide or suppress findings",
+            "weaken tests or modify unrelated code",
+            "Preserve repository remediation limits and any existing attempt budget",
+            "explicit user consent",
+            "never automatically resubmit in a loop",
+            "advisory only",
+        )
+        for safeguard in safeguards:
+            with self.subTest(safeguard=safeguard):
+                self.assertIn(safeguard, body)
 
     def test_workflow_audit_report_contract(self):
         body = (COMMANDS / "workflow.md").read_text(encoding="utf-8")
