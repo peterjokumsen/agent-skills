@@ -29,12 +29,32 @@ STATUS_RANK = {
 MODES = {"preflight", "submit"}
 COVERAGE_STATES = {"full", "partial", "unavailable"}
 REPORT_STATES = {"available", "missing", "invalid", "stale"}
-LANGUAGES = {"go", "javascript"}
+LANGUAGE_FORMATS = {
+    "go": {"go-coverprofile"},
+    "javascript": {"lcov"},
+    "typescript": {"lcov"},
+    "python": {"cobertura"},
+}
+LANGUAGES = set(LANGUAGE_FORMATS)
+FORMATS = {"go-coverprofile", "lcov", "cobertura"}
 GATE_STATES = {"not-evaluated", "passed", "failed", "warning", "unknown"}
 FINDINGS_STATES = {"not-evaluated", "available", "unavailable"}
 FINDING_TYPES = {"BUG", "VULNERABILITY", "CODE_SMELL", "SECURITY_HOTSPOT"}
 SEVERITIES = {"INFO", "MINOR", "MAJOR", "CRITICAL", "BLOCKER"}
 DIAGNOSTIC_SEVERITIES = {"info", "warning", "error"}
+CAPABILITY_PLANS = {
+    "not-evaluated", "unknown", "FREE", "OSS", "PAID", "TEAM", "ENTERPRISE",
+}
+CAPABILITY_VISIBILITIES = {
+    "not-evaluated", "unknown", "public", "private",
+}
+CAPABILITY_ANALYSIS_MODES = {
+    "not-evaluated", "unknown", "ci-based", "automatic",
+}
+CAPABILITY_BRANCH_ANALYSIS = {
+    "not-evaluated", "unknown", "eligible", "ineligible",
+}
+ELIGIBLE_PLANS = {"OSS", "PAID", "TEAM", "ENTERPRISE"}
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
 TARGET_SUFFIX = re.compile(r"^([a-f0-9]{12})-([a-z0-9]{12,32})$")
@@ -49,9 +69,9 @@ SENSITIVE_QUERY = {"token", "password", "secret", "login", "authorization",
 
 TOP_LEVEL = (
     "schemaVersion", "contract", "mode", "status", "exitCode", "advisory",
-    "generatedAt", "candidate", "project", "submission", "scope", "task",
-    "gate", "findingsStatus", "findingsTotal", "findings", "diagnostics",
-    "limitations",
+    "generatedAt", "candidate", "project", "submission", "scope",
+    "capability", "task", "gate", "findingsStatus", "findingsTotal",
+    "findings", "diagnostics", "limitations",
 )
 CANDIDATE_KEYS = ("commitSha", "branch", "clean", "baseline")
 BASELINE_KEYS = ("branch", "commitSha")
@@ -59,7 +79,10 @@ PROJECT_KEYS = ("key", "organization", "hostUrl", "targetBranch",
                 "namespacePrefix")
 SUBMISSION_KEYS = ("requested", "uploadAttempted", "authConfigured")
 SCOPE_KEYS = ("coverage", "reports")
-REPORT_KEYS = ("language", "path", "status", "bytes", "sha256")
+REPORT_KEYS = ("language", "format", "path", "status", "bytes", "sha256")
+CAPABILITY_KEYS = (
+    "plan", "projectVisibility", "analysisMode", "branchAnalysis",
+)
 TASK_KEYS = ("id", "status", "analysisId")
 GATE_KEYS = ("status", "rawStatus", "conditions")
 CONDITION_KEYS = ("metricKey", "status", "actualValue", "errorThreshold",
@@ -148,6 +171,13 @@ def _string(value, where):
     return value
 
 
+def _nonempty_string(value, where):
+    text = _string(value, where)
+    if not text.strip():
+        _schema_error(f"{where} must not be empty")
+    return text
+
+
 def _boolean(value, where):
     if not isinstance(value, bool):
         _schema_error(f"{where} must be a boolean")
@@ -169,7 +199,7 @@ def _array(value, where):
 
 
 def _enum(value, allowed, where):
-    if value not in allowed:
+    if not isinstance(value, str) or value not in allowed:
         _schema_error(f"{where} has unsupported value {value!r}")
     return value
 
@@ -235,33 +265,143 @@ def _validate_submission(value):
 
 def _validate_report(value, where):
     report = _exact_keys(value, REPORT_KEYS, where)
-    _enum(report["language"], LANGUAGES, f"{where}.language")
-    _string(report["path"], f"{where}.path")
-    _enum(report["status"], REPORT_STATES, f"{where}.status")
-    _integer(report["bytes"], f"{where}.bytes", minimum=0)
+    language = _enum(report["language"], LANGUAGES, f"{where}.language")
+    fmt = _enum(report["format"], FORMATS, f"{where}.format")
+    if fmt not in LANGUAGE_FORMATS[language]:
+        _schema_error(
+            f"{where}.format {fmt!r} is not supported for language "
+            f"{language!r}"
+        )
+    path = _string(report["path"], f"{where}.path")
+    if not _safe_relative_path(path):
+        _schema_error(f"{where}.path must be a clean repository-relative path")
+    status = _enum(report["status"], REPORT_STATES, f"{where}.status")
+    size = _integer(report["bytes"], f"{where}.bytes", minimum=0)
     sha = _string(report["sha256"], f"{where}.sha256")
     if not (sha == "" or SHA256.fullmatch(sha)):
         _schema_error(f"{where}.sha256 must be empty or a lowercase SHA-256")
+    if status == "available":
+        if size <= 0 or not SHA256.fullmatch(sha):
+            _schema_error(
+                f"{where} with status available requires positive bytes and "
+                "a lowercase SHA-256"
+            )
+    elif size != 0 or sha != "":
+        _schema_error(
+            f"{where} with status {status} must not include bytes or sha256"
+        )
+
+
+def _computed_coverage(reports):
+    if not reports:
+        return "unavailable"
+    available = sum(1 for report in reports
+                    if report["status"] == "available")
+    if available == len(reports):
+        return "full"
+    if available > 0:
+        return "partial"
+    return "unavailable"
 
 
 def _validate_scope(value):
     scope = _exact_keys(value, SCOPE_KEYS, "scope")
-    _enum(scope["coverage"], COVERAGE_STATES, "scope.coverage")
-    for index, report in enumerate(_array(scope["reports"],
-                                          "scope.reports")):
+    coverage = _enum(scope["coverage"], COVERAGE_STATES, "scope.coverage")
+    reports = _array(scope["reports"], "scope.reports")
+    paths = set()
+    for index, report in enumerate(reports):
         _validate_report(report, f"scope.reports[{index}]")
+        path = report["path"]
+        if path in paths:
+            raise ContractError(
+                "duplicate-coverage-report",
+                f"duplicate coverage report path {path!r}",
+            )
+        paths.add(path)
+    computed = _computed_coverage(reports)
+    if coverage != computed:
+        _schema_error(
+            f"scope.coverage is {coverage!r} but reports compute {computed!r}"
+        )
 
 
-def _validate_task(value):
+def _validate_capability(value):
+    capability = _exact_keys(value, CAPABILITY_KEYS, "capability")
+    plan = _enum(capability["plan"], CAPABILITY_PLANS, "capability.plan")
+    visibility = _enum(
+        capability["projectVisibility"], CAPABILITY_VISIBILITIES,
+        "capability.projectVisibility",
+    )
+    analysis_mode = _enum(
+        capability["analysisMode"], CAPABILITY_ANALYSIS_MODES,
+        "capability.analysisMode",
+    )
+    branch = _enum(
+        capability["branchAnalysis"], CAPABILITY_BRANCH_ANALYSIS,
+        "capability.branchAnalysis",
+    )
+    if plan == "FREE" and branch == "eligible":
+        _schema_error("capability FREE plan cannot be branch-analysis eligible")
+    if plan == "OSS" and visibility != "public" and branch == "eligible":
+        _schema_error(
+            "capability OSS branch analysis requires a verified public project"
+        )
+    if analysis_mode != "ci-based" and branch == "eligible":
+        _schema_error(
+            "capability branch-analysis eligibility requires ci-based "
+            "analysis mode"
+        )
+    if branch == "eligible" and plan not in ELIGIBLE_PLANS:
+        _schema_error(
+            f"capability plan {plan!r} cannot be branch-analysis eligible"
+        )
+
+
+def _validate_task(value, candidate):
     if value is None:
         return
-    task = _exact_keys(value, TASK_KEYS, "task")
+    task = _exact_keys(value, TASK_KEYS, "task", optional=("revision",))
     _validate_string_fields(task, TASK_KEYS, "task")
+    _nonempty_string(task["id"], "task.id")
+    _nonempty_string(task["status"], "task.status")
+    if "revision" not in task:
+        return
+    revision = _string(task["revision"], "task.revision")
+    if not SHA40.fullmatch(revision):
+        _schema_error(
+            "task.revision must be a lowercase 40-character commit SHA"
+        )
+    commit = candidate["commitSha"]
+    if not SHA40.fullmatch(commit) or revision != commit:
+        _schema_error(
+            "task.revision must match candidate.commitSha exactly"
+        )
+
+
+def _validate_task_evidence(task, gate, findings_status, candidate):
+    if task is None:
+        if gate["status"] != "not-evaluated" or findings_status == "available":
+            _schema_error("gate/findings evidence requires task evidence")
+        return
+    if gate["status"] == "not-evaluated" and findings_status != "available":
+        return
+    if not task["analysisId"].strip():
+        _schema_error(
+            "task.analysisId is required when gate/findings evidence is "
+            "evaluated"
+        )
+    if "revision" not in task or task["revision"] != candidate["commitSha"]:
+        _schema_error(
+            "verified task.revision matching candidate.commitSha is required "
+            "when gate/findings evidence is evaluated"
+        )
 
 
 def _validate_condition(value, where):
     condition = _exact_keys(value, CONDITION_KEYS, where)
     _validate_string_fields(condition, CONDITION_KEYS, where)
+    _nonempty_string(condition["metricKey"], f"{where}.metricKey")
+    _nonempty_string(condition["status"], f"{where}.status")
 
 
 def _validate_gate(value):
@@ -278,11 +418,24 @@ def _validate_impact(value, where):
     _validate_string_fields(impact, IMPACT_KEYS, where)
 
 
+def _safe_finding_path(path):
+    if not isinstance(path, str) or not path or path.startswith("/"):
+        return False
+    if "\\" in path or "\x00" in path:
+        return False
+    return ".." not in path.split("/")
+
+
 def _validate_finding(value, where):
     finding = _exact_keys(value, FINDING_KEYS, where,
                           optional=("impacts",))
     _validate_string_fields(finding, ("key", "rule", "file", "message", "link"),
                             where)
+    for key in ("key", "rule", "file", "message", "link"):
+        if not finding[key]:
+            _schema_error(f"{where}.{key} must not be empty")
+    if not _safe_finding_path(finding["file"]):
+        _schema_error(f"{where}.file must be a safe repository-relative path")
     _enum(finding["type"], FINDING_TYPES, f"{where}.type")
     _enum(finding["severity"], SEVERITIES, f"{where}.severity")
     if finding["line"] is not None:
@@ -305,16 +458,24 @@ def _validate_findings(value):
             f"findingsTotal {findings_total} does not match "
             f"{len(findings)} findings",
         )
+    seen = set()
     for index, finding in enumerate(findings):
         _validate_finding(finding, f"findings[{index}]")
+        key = finding["key"]
+        if key in seen:
+            raise ContractError(
+                "duplicate-finding",
+                f"duplicate finding identifier {key!r}",
+            )
+        seen.add(key)
 
 
 def _validate_diagnostic(value, where):
     diagnostic = _exact_keys(value, DIAGNOSTIC_KEYS, where)
-    _string(diagnostic["code"], f"{where}.code")
+    _nonempty_string(diagnostic["code"], f"{where}.code")
     _enum(diagnostic["severity"], DIAGNOSTIC_SEVERITIES,
           f"{where}.severity")
-    _string(diagnostic["message"], f"{where}.message")
+    _nonempty_string(diagnostic["message"], f"{where}.message")
 
 
 def _validate_diagnostics(value):
@@ -348,9 +509,14 @@ def validate_result(value):
     _validate_project(value["project"])
     _validate_submission(value["submission"])
     _validate_scope(value["scope"])
-    _validate_task(value["task"])
+    _validate_capability(value["capability"])
+    _validate_task(value["task"], value["candidate"])
     _validate_gate(value["gate"])
     _validate_findings(value)
+    _validate_task_evidence(
+        value["task"], value["gate"], value["findingsStatus"],
+        value["candidate"],
+    )
     _validate_diagnostics(value["diagnostics"])
     _validate_limitations(value["limitations"])
     return value
@@ -424,12 +590,9 @@ def validate_target(prefix, target, candidate_sha):
     return None
 
 
-def _report_issues(report, seen):
+def _report_issues(report):
     issues = []
     language = report["language"]
-    if language in seen:
-        issues.append(f"duplicate {language} coverage report")
-    seen.add(language)
     if not _safe_relative_path(report["path"]):
         issues.append(f"{language} coverage path is unsafe")
     if report["status"] != "available":
@@ -444,17 +607,13 @@ def _report_issues(report, seen):
 
 def _coverage_state(scope):
     issues = []
-    seen = set()
     reports = scope["reports"]
+    if not reports:
+        issues.append("no coverage reports were declared")
     for report in reports:
-        issues.extend(_report_issues(report, seen))
+        issues.extend(_report_issues(report))
     if scope["coverage"] != "full":
         issues.append(f"declared coverage scope is {scope['coverage']}, not full")
-    missing = sorted(LANGUAGES - seen)
-    if missing:
-        issues.append(f"missing declared coverage for: {', '.join(missing)}")
-    if len(reports) != len(LANGUAGES):
-        issues.append("declared full coverage must contain one report per language")
     return not issues, issues
 
 
@@ -623,8 +782,6 @@ def _check_preflight_mode(data, status, add):
     if status in ("gate-failed", "findings"):
         add("invalid", "preflight-inconsistent",
             "preflight result cannot claim an analysis gate or findings")
-    if status != "passed":
-        return
     submission = data["submission"]
     if submission["requested"] or submission["uploadAttempted"]:
         add("invalid", "preflight-inconsistent",
@@ -639,6 +796,10 @@ def _check_preflight_mode(data, status, add):
             or data["findingsTotal"] != 0):
         add("invalid", "preflight-inconsistent",
             "preflight result cannot evaluate analyzer findings")
+    capability = data["capability"]
+    if any(value != "not-evaluated" for value in capability.values()):
+        add("invalid", "preflight-inconsistent",
+            "preflight result cannot evaluate cloud capability")
 
 
 def _check_submit_submission(data, add):
@@ -685,10 +846,18 @@ def _check_submit_gate_failed(data, add):
             "gate-failed status requires available findings evidence")
 
 
+def _check_submit_capability(data, add):
+    capability = data["capability"]
+    if capability["branchAnalysis"] != "eligible":
+        add("unavailable", "capability-ineligible",
+            "submitted analysis requires verified branch-analysis eligibility")
+
+
 def _check_submit_mode(data, status, add):
     if status not in ("passed", "findings", "gate-failed"):
         return
     _check_submit_submission(data, add)
+    _check_submit_capability(data, add)
     if status == "passed":
         _check_submit_passed(data, add)
     elif status == "findings":
@@ -936,6 +1105,7 @@ def evaluate_result(data, expected=None, runner_exit_code=None,
         "candidate": data["candidate"],
         "project": data["project"],
         "submission": data["submission"],
+        "capability": data["capability"],
         "scope": {
             "coverage": data["scope"]["coverage"],
             "complete": coverage_complete,
