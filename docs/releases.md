@@ -9,6 +9,10 @@ Each skill and the OpenCode command bundle are independently versioned. Git tags
 - A new skill starts at `v1.0.0`. Existing shared releases and tags are preserved. Until a skill has its own tag, the migration baseline is the last shared release `v1.1.1` (commit `4e5d24a7a2c887b71528b13bab2474dfac0ca92e`); if its directory changed since then, it receives `v1.1.2`.
 - Tags are immutable; do not move or delete existing tags. Releases provide GitHub's source archives at the tagged commit. Install the specific skill, not all skills from another skill's version tag. There is deliberately no single latest release for the entire collection; use the release list and matching skill tag.
 
+## Sonar skill and command bundle
+
+`sonar-scan` and `opencode-commands` remain independent release units. Changes to the skill tree (including its validator, reference documentation, tests and fixtures) release only `sonar-scan`; changes under `commands/opencode/` release only `opencode-commands`; documentation outside those trees (such as README, `docs/` or the global instructions example) triggers no release. Updating the pinned `sonar-local` contract does not couple their versions or introduce a provider dependency.
+
 ## OpenCode command bundle
 
 - Tags use `opencode-commands/vMAJOR.MINOR.PATCH`. The initial bundle release is `opencode-commands/v1.0.0`; subsequent changes to the complete `commands/opencode/` tree receive patch bumps.

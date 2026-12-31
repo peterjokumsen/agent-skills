@@ -215,6 +215,43 @@ class ReleasePlanningTests(unittest.TestCase):
         self.commit("docs: update README")
         self.assertEqual(self.plan(published), [])
 
+    def test_sonar_script_fixtures_and_docs_release_independently(self):
+        skill_fixture = "skills/sonar-scan/scripts/fixtures/example.json"
+        command_path = "commands/opencode/sonar.md"
+        self.write("skills/sonar-scan/SKILL.md", "sonar")
+        self.write(skill_fixture, "{}")
+        self.write(command_path, "sonar")
+        candidate = self.commit("feat(skills): add sonar wrapper fixture")
+        self.assertEqual(self.plan(), [
+            release.Release("opencode-commands", "opencode-commands/v1.0.0",
+                            candidate, None),
+            release.Release("sonar-scan", "sonar-scan/v1.0.0", candidate, None),
+        ])
+        release.git("tag", "opencode-commands/v1.0.0")
+        release.git("tag", "sonar-scan/v1.0.0")
+        published = {
+            "opencode-commands/v1.0.0": "published",
+            "sonar-scan/v1.0.0": "published",
+        }
+        self.write(skill_fixture, '{"updated": true}')
+        candidate = self.commit("fix(sonar-scan): update fixture")
+        self.assertEqual(self.plan(published), [
+            release.Release("sonar-scan", "sonar-scan/v1.0.1", candidate,
+                            "sonar-scan/v1.0.0"),
+        ])
+        release.git("tag", "sonar-scan/v1.0.1")
+        published["sonar-scan/v1.0.1"] = "published"
+        self.write("README.md", "documentation only")
+        self.write("docs/global-agents.md", "documentation only")
+        self.commit("docs: update sonar guidance")
+        self.assertEqual(self.plan(published), [])
+        self.write(command_path, "updated sonar command")
+        candidate = self.commit("feat(commands): update sonar command")
+        self.assertEqual(self.plan(published), [
+            release.Release("opencode-commands", "opencode-commands/v1.0.1",
+                            candidate, "opencode-commands/v1.0.0"),
+        ])
+
     def test_removed_bundle_is_not_released(self):
         path = "commands/opencode/review.md"
         self.write(path, "initial")
