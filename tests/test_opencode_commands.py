@@ -80,6 +80,17 @@ class OpenCodeCommandTests(unittest.TestCase):
             "explicit user consent",
             "never automatically resubmit in a loop",
             "advisory only",
+            "repository-native wrapper around the pinned shared `sonar-local` binary",
+            "exact binary version check",
+            "canonical v1 result contract",
+            "Do not duplicate scanner, Sonar API or tool installation logic",
+            "capability evidence",
+            "exact task revision attribution",
+            "preflight-ready",
+            "actual scan findings or gate",
+            "do not add v2 or older-contract compatibility",
+            "offline preflight records capability as not-evaluated",
+            "pinned shared CLI verify cloud capability immediately before uploading",
         )
         for safeguard in safeguards:
             with self.subTest(safeguard=safeguard):
@@ -94,11 +105,19 @@ class OpenCodeCommandTests(unittest.TestCase):
                 self.assertIn("duplicate scans", body)
                 self.assertIn("exact-head CI/Sonar", body)
                 self.assertIn("missing local evidence as a pass", body)
+                self.assertIn("pinned shared `sonar-local` binary", body)
+                self.assertIn("canonical v1", body)
+                self.assertIn("preflight-ready", body)
+                self.assertIn("scanner", body)
         body = (COMMANDS / "workflow.md").read_text(encoding="utf-8")
         self.assertIn("optional repository-local Sonar preflight", body)
         self.assertIn("cloud-upload authorization", body)
         self.assertIn("duplicate-scan avoidance", body)
         self.assertIn("advisory versus authoritative exact-head evidence", body)
+        self.assertIn("pinned shared binary", body)
+        self.assertIn("exact binary version-check", body)
+        self.assertIn("canonical v1 result contract", body)
+        self.assertIn("preflight-ready versus actual scan findings/gate", body)
 
     def test_workflow_audit_report_contract(self):
         body = (COMMANDS / "workflow.md").read_text(encoding="utf-8")
