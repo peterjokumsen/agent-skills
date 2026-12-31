@@ -47,6 +47,22 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIsNone(report["fallback"])
         self.assertFalse((self.root / "changed").exists())
 
+
+    def test_documented_wrapper_around_pinned_binary_is_supported(self):
+        self.doc(
+            "docs/sonar-local.md",
+            "# Local Sonar wrapper\n"
+            "Run `./scripts/sonar-local` around the pinned `sonar-local` "
+            "binary v1.2.3 and verify `sonar-local --version` before use.\n",
+        )
+        self.executable("scripts/sonar-local", "#!/bin/sh\nexit 0\n")
+        completed, report = run_discovery(self.root)
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(report["status"], "supported")
+        self.assertEqual(report["runner"]["path"], "scripts/sonar-local")
+        self.assertNotIn("installed", report)
+        self.assertFalse((self.root / "dist").exists())
+
     def test_documented_package_script_is_supported(self):
         self.doc("README.md", "Run `pnpm sonar:local` for local preflight.\n")
         (self.root / "package.json").write_text(json.dumps({

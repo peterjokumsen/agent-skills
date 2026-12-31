@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only discovery of a documented repository-local Sonar runner."""
+"""Read-only discovery of a documented repository-native Sonar wrapper."""
 import argparse
 import json
 import os
@@ -284,13 +284,14 @@ def discover(repo_root, entry_point=None):
     unique = _unique_candidates(candidates)
     if not unique:
         return _unsupported(
-            root, "no documented repository-local Sonar preflight runner found"
+            root, "no documented repository-native wrapper for the pinned local "
+            "Sonar binary found"
         )
     if len(unique) > 1:
         return {
             "repoRoot": str(root),
             "status": "ambiguous",
-            "reason": "multiple documented local Sonar candidates found; "
+            "reason": "multiple documented local Sonar wrapper candidates found; "
                       "inspect repository instructions before choosing",
             "runner": None,
             "candidates": unique,
@@ -300,7 +301,7 @@ def discover(repo_root, entry_point=None):
     return {
         "repoRoot": str(root),
         "status": "supported",
-        "reason": "one documented repository-local runner candidate found",
+        "reason": "one documented repository-native wrapper candidate found",
         "runner": unique[0],
         "candidates": unique,
         "fallback": None,

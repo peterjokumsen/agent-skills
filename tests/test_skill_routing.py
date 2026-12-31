@@ -74,8 +74,11 @@ class SkillRoutingTests(unittest.TestCase):
         skill = SKILLS / "sonar-scan"
         for relative in (
             "SKILL.md", "references/result-contract.md",
-            "references/repository-discovery.md", "scripts/sonar_result.py",
-            "scripts/discover_native.py", "agents/openai.yaml",
+            "references/repository-discovery.md",
+            "references/shared-binary.md", "scripts/sonar_result.py",
+            "scripts/discover_native.py", "scripts/test_sonar_result.py",
+            "scripts/test_sonar_conformance.py", "scripts/test_discover_native.py",
+            "scripts/fixtures/canonical/SHA256SUMS", "agents/openai.yaml",
             "assets/icon.svg",
         ):
             self.assertTrue((skill / relative).is_file(), relative)
@@ -98,6 +101,37 @@ class SkillRoutingTests(unittest.TestCase):
         self.assertIn("unsupported", reference.lower())
         self.assertIn("Connected Mode", reference)
         self.assertIn("attempt budget", stack.lower())
+        for text in (read("skills/sonar-scan/SKILL.md"), create, reference):
+            lower = text.lower()
+            self.assertIn("pinned", lower)
+            self.assertIn("canonical v1", lower)
+            self.assertIn("preflight-ready", lower)
+            self.assertIn("capability", lower)
+        shared = read("skills/sonar-scan/references/shared-binary.md")
+        for phrase in (
+            "non-draft", "matching checksum", "sonar-local --version",
+            "exact match", "canonical `contracts/sonar-local/v1/result.schema.json`",
+            "schema version 1 only", "no v2", "tool installation engine",
+        ):
+            self.assertIn(phrase, shared)
+        contract = read("skills/sonar-scan/references/result-contract.md")
+        for phrase in (
+            "schemaVersion: 1", "capability", "go-coverprofile",
+            "cobertura", "typescript", "task.revision", "no v2",
+            "preflight-ready",
+            "Offline preflight cannot establish cloud capability",
+            "shared CLI verifies capability immediately before uploading",
+            "multiple reports may share a language when their paths are distinct",
+            "duplicate report paths are rejected",
+        ):
+            self.assertIn(phrase, contract)
+        self.assertNotIn("duplicate-language", contract)
+        skill = read("skills/sonar-scan/SKILL.md")
+        self.assertIn("offline preflight cannot establish cloud capability", skill)
+        self.assertIn("shared CLI verify plan/project/visibility/analysis-mode capability", skill)
+        workflows = read("skills/create-pr/references/repository-workflows.md")
+        self.assertIn("offline preflight cannot establish cloud plan/project/visibility/analysis-mode eligibility", workflows)
+        self.assertIn("pinned shared CLI verifies capability immediately before uploading", workflows)
 
     def test_skills_in_install_guidance(self):
         readme = read("README.md")
