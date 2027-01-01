@@ -41,7 +41,8 @@ class SkillRoutingTests(unittest.TestCase):
 
     def test_shipped_skills_have_no_project_specific_assumptions(self):
         forbidden = (
-            "memorywell", "memwell", "sonarcloud", "affected nx", "nx_no_cloud",
+            "memorywell", "memwell", "sonarcloud",
+            "affected nx", "nx_no_cloud",
             "ci_pr-watch", "ci_pr-diagnose", "ci_attempts", "agent-ci-validation",
             ".agents/workflows/", ".opencode/skills/", "docs/stacked_prs.md",
             "docs/remediation.md", "tools/shims/", "tools/ci-cli/",
@@ -187,6 +188,32 @@ class SkillRoutingTests(unittest.TestCase):
         self.assertIn("issue-only", create.lower() + stack_lower)
         self.assertIn("do not duplicate project logic", stack_lower)
         self.assertIn("do not mark work done", stack_lower)
+
+    def test_coordination_integration_is_optional_private_and_delegated(self):
+        create = read("skills/create-pr/SKILL.md")
+        create_ref = read("skills/create-pr/references/repository-workflows.md")
+        monitor = read("skills/monitor-pr/SKILL.md")
+        monitor_ref = read("skills/monitor-pr/references/repository-adapters.md")
+        stack = read("skills/stack-pr/SKILL.md")
+        for text in (create, create_ref, monitor, monitor_ref, stack):
+            lower = text.lower()
+            with self.subTest(path=text[:40]):
+                self.assertIn("coordination", lower)
+                self.assertIn("track-work", text)
+                self.assertIn("optional", lower)
+                self.assertIn("private", lower)
+                self.assertIn("explicitly requested or an existing association is verified", lower)
+                self.assertIn("discussion links", lower)
+                self.assertIn("private source details", lower)
+        self.assertIn("preparation-only", create.lower())
+        self.assertIn("separate target", create.lower())
+        self.assertIn("preparation-only", create_ref.lower())
+        self.assertIn("read-only by default", monitor.lower())
+        self.assertIn("read-only by default", monitor_ref.lower())
+        self.assertIn("preparation-only", stack.lower())
+        self.assertIn("owns aggregate tracker updates", stack.lower())
+        self.assertIn("aggregate coordination updates", stack.lower())
+        self.assertIn("never infer", stack.lower())
 
     def test_global_guidance_requires_work_tracking(self):
         guidance = read("docs/global-agents.md")
