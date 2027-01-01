@@ -12,6 +12,7 @@ Reusable, repository-aware AI agent skills following the [Agent Skills format](h
 | [monitor-pr](skills/monitor-pr/SKILL.md) | Observe PR checks, identify failures and report evidence using repository-native tooling or a bounded GitHub CLI fallback. |
 | [stack-pr](skills/stack-pr/SKILL.md) | Plan, publish and monitor a dependent stack of PRs using approved tooling such as `gh stack`. |
 | [sonar-scan](skills/sonar-scan/SKILL.md) | Discover a repository-local Sonar preflight runner, validate its versioned advisory result and optionally remediate scoped findings with bounded attempts. |
+| [track-work](skills/track-work/SKILL.md) | Discover a configured GitHub Project and reconcile issue work, statuses, blockers and maintenance across repositories. |
 
 ## Global engineering instructions
 
@@ -36,8 +37,8 @@ Select the relevant skills for PR workflows and optional local Sonar preflight. 
 ```sh
 npx skills list -g
 npx skills check -g
-npx skills update -g create-pr monitor-pr stack-pr sonar-scan
-npx skills remove -g -a codex create-pr monitor-pr stack-pr sonar-scan
+npx skills update -g create-pr monitor-pr stack-pr sonar-scan track-work
+npx skills remove -g -a codex create-pr monitor-pr stack-pr sonar-scan track-work
 ```
 
 The last command removes these skills from Codex; omit the agent option to select other agents. Review update and removal prompts before confirming.
@@ -60,12 +61,12 @@ Clone the repository (optionally check out a reviewed tag or commit) and copy th
 git clone https://github.com/peterjokumsen/agent-skills.git
 cd agent-skills
 mkdir -p "$HOME/.agents/skills"
-cp -a skills/create-pr skills/monitor-pr skills/stack-pr skills/sonar-scan "$HOME/.agents/skills/"
+cp -a skills/create-pr skills/monitor-pr skills/stack-pr skills/sonar-scan skills/track-work "$HOME/.agents/skills/"
 ```
 
 If either destination already exists, inspect it before copying to avoid overwriting a local skill. Do not install the same skill from multiple locations. See your agent's installation documentation for other clients.
 
-Requirements for GitHub CLI fallback: Git, authenticated `gh`, and Python 3.9+ for the monitor script. Repository-native tooling may have its own requirements.
+Requirements for GitHub CLI workflows: Git, authenticated `gh` (with `read:project` for reads or `project` for project updates), and Python 3.9+ for the bundled helper scripts. Repository-native tooling may have its own requirements.
 
 ## OpenCode commands
 
@@ -141,6 +142,19 @@ The `sonar-scan` skill and `/sonar` command orchestrate an optional repository-o
 - Missing credentials, rejected upload, unsupported repositories, unsafe targets, stale or partial evidence and timeouts are reported as blocked/unsupported/unavailable rather than passed. Use repository-documented fallback such as IDE Connected Mode or manual verification when local isolation is unavailable.
 - Local preflight is advisory only and never replaces authoritative exact-head CI/Sonar checks or human merge gates. `create-pr`, `stack-pr`, `/pr`, `/implement` and `/workflow` integrate it optionally without duplicate scans or making it a hard dependency. The `sonar-scan` skill and OpenCode command bundle keep independent release versioning (see [the release process](docs/releases.md)).
 
+## Work tracking (optional)
+
+`track-work` keeps issue work visible in a configured GitHub Project across repositories. It discovers the project from explicit flags/environment, repository `.github/track-work.json`, or user config at `$XDG_CONFIG_HOME/track-work/config.json` (fallback `~/.config/track-work/config.json`). The project must define `Status`, `Priority`, `Next action`, `Waiting on` and `Discussion` fields and options; the skill validates against discovered options rather than creating project configuration.
+
+```sh
+python3 skills/track-work/scripts/track_work.py discover
+python3 skills/track-work/scripts/track_work.py update --dry-run --issue OWNER/REPO#123 --status "In progress" --next-action "Implement the change"
+python3 skills/track-work/scripts/track_work.py reconcile --input plan.json --dry-run
+python3 skills/track-work/scripts/track_work.py maintain --dry-run
+```
+
+Updates are idempotent, preserve unspecified fields and existing items, support multiple repositories and never close issues. `maintain` marks closed issues Done and archives only closed Done items after the archive window, keeping incomplete work visible. Built-in project workflow settings are UI-managed where APIs do not support them; use agent-driven maintenance when native automation is insufficient. See `skills/track-work/references/configuration.md` and `skills/track-work/references/automation.md`.
+
 ## Usage
 
 Ask your agent to:
@@ -150,6 +164,7 @@ Ask your agent to:
 - Use `monitor-pr` to monitor PR #123 in the active repository without changing code.
 - Use `monitor-pr` to report the status of every layer in an existing PR stack.
 - Use `sonar-scan` to discover a repository-local Sonar preflight, validate its advisory result and report findings or fallback limitations.
+- Use `track-work` to register issue work in a configured GitHub Project, update statuses and next actions, reconcile existing items or maintain completed work.
 
 For direct read-only monitoring, pass the actual required checks defined by your repository:
 
@@ -169,6 +184,7 @@ A successful CI run on `main` automatically publishes a GitHub Release for each 
 python3 -m unittest discover -s tests -v
 python3 -m unittest discover -s skills/monitor-pr/scripts -v
 python3 -m unittest discover -s skills/sonar-scan/scripts -v
+python3 -m unittest discover -s skills/track-work/scripts -v
 ```
 
 Tests are offline and require only Python's standard library. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding skills and commands.

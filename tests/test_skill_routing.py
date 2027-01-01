@@ -133,12 +133,31 @@ class SkillRoutingTests(unittest.TestCase):
         self.assertIn("offline preflight cannot establish cloud plan/project/visibility/analysis-mode eligibility", workflows)
         self.assertIn("pinned shared CLI verifies capability immediately before uploading", workflows)
 
+    def test_track_work_is_independent_skill(self):
+        skill = SKILLS / "track-work"
+        for relative in (
+            "SKILL.md", "references/configuration.md", "references/automation.md",
+            "scripts/track_work.py", "scripts/test_track_work.py",
+            "agents/openai.yaml", "assets/icon.svg",
+        ):
+            self.assertTrue((skill / relative).is_file(), relative)
+        self.assertIn("name: track-work", read("skills/track-work/SKILL.md"))
+        self.assertIn("skills/track-work/SKILL.md", read("README.md"))
+        self.assertIn("Test track-work", read(".github/workflows/ci.yml"))
+        script = read("skills/track-work/scripts/track_work.py")
+        for guard in (
+            "never close issues", "dry_run", "archived", "viewer_can_update",
+            "permission_denied", "issue_not_found", "field_missing",
+        ):
+            self.assertIn(guard.lower(), (script + read("skills/track-work/SKILL.md")).lower())
+
     def test_skills_in_install_guidance(self):
         readme = read("README.md")
-        for name in ("create-pr", "monitor-pr", "stack-pr", "sonar-scan"):
+        for name in ("create-pr", "monitor-pr", "stack-pr", "sonar-scan", "track-work"):
             self.assertIn(name, readme)
         self.assertIn("skills/stack-pr", readme)
         self.assertIn("skills/sonar-scan", readme)
+        self.assertIn("skills/track-work", readme)
         self.assertIn("Local Sonar preflight (optional)", readme)
 
 if __name__ == "__main__":
