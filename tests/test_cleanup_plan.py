@@ -1111,5 +1111,278 @@ class CleanupPlannerTests(unittest.TestCase):
         self.assertTrue(path.exists())
 
 
+class CleanupHelperTests(unittest.TestCase):
+    def test_repository_and_freshness_validation_helpers(self):
+        self.assertTrue(cleanup.is_full_sha("A" * 40))
+        self.assertFalse(cleanup.is_full_sha("not-a-sha"))
+        self.assertEqual(cleanup.parse_remote_repository("https://github.com/Owner/Repo.git"), "owner/repo")
+        self.assertEqual(cleanup.parse_remote_repository("git@github.com:Owner/Repo.git"), "owner/repo")
+        self.assertIsNone(cleanup.parse_remote_repository(None))
+        self.assertIsNone(cleanup.parse_remote_repository("https://example.com/owner/repo"))
+        self.assertIsNone(cleanup.parse_remote_repository("https://github.com/onlyowner"))
+        self.assertEqual(cleanup.normalize_repository({"identity": "https://github.com/Owner/Repo.git"}), "owner/repo")
+        self.assertEqual(cleanup.normalize_repository("github.com/Owner/Repo"), "owner/repo")
+        self.assertIsNone(cleanup.normalize_repository(None))
+        self.assertIsNone(cleanup._parse_iso_utc("bad-date"))
+        self.assertIsNone(cleanup._parse_iso_utc("2027-01-01T00:00:00"))
+        self.assertIsNone(cleanup._freshness_record({})["captured_at"])
+        self.assertEqual(cleanup._freshness_record({"freshness": {"nonce": "short", "captured_at": "2027-01-01T00:00:00Z"}})["status"], "invalid")
+        self.assertEqual(cleanup._freshness_record({"freshness": {"nonce": "fresh-nonce", "captured_at": "bad"}})["status"], "invalid")
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._validate_control_free([], "label")
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._validate_control_free("bad\x01value", "label")
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._validate_control_free("bad\tvalue", "label")
+        self.assertEqual(cleanup._validate_control_free("ok\tvalue", "label", allow_tab=True), "ok\tvalue")
+        for invalid in ("-branch", "/branch", "branch/", "branch.", "a..b", "a@{b", "a//b", "with space", "a.lock"):
+            with self.subTest(branch=invalid):
+                with self.assertRaises(cleanup.EvidenceError):
+                    cleanup._validate_branch_name(invalid)
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._validate_remote_name(["--help"])
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._validate_worktree_path_operand("relative/path")
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._run_git(self_absent_path(), "status")
+
+    def test_path_and_file_helpers_reject_unsafe_inputs(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        root_file = root / "file.json"
+        root_file.write_text("{}", encoding="utf-8")
+        roots = [root]
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._confined_existing_path("", roots)
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._confined_existing_path(str(root_file), roots, expect_directory=True)
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._confined_existing_path(str(root), roots)
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._walk_confined_entries(root, ["..", "etc"])
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._walk_confined_entries(root, ["missing"])
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._safe_filename("bad name")
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._safe_filename("..")
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._write_new_confined_file(str(root_file / "nested.json"), roots, "{}")
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._write_new_confined_file(str(root / "bad name.json"), roots, "{}")
+        with self.assertRaises((OSError, cleanup.EvidenceError)):
+            cleanup._load_json_file(str(root / "missing.json"), roots)
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._load_json_file(str(root), roots)
+
+    def test_porcelain_and_parsing_helpers(self):
+        worktree_output = (
+            "worktree /repo\0HEAD " + "a" * 40 + "\0branch refs/heads/main\0locked busy\0\0"
+            "worktree /detached\0HEAD " + "b" * 40 + "\0detached\0bare\0prunable gone\0"
+        )
+        records = cleanup.parse_worktree_porcelain(worktree_output)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["lock_reason"], "busy")
+        self.assertTrue(records[1]["detached"])
+        self.assertTrue(records[1]["bare"])
+        self.assertTrue(records[1]["prunable"])
+
+        status = cleanup.parse_status_porcelain(
+            b"R  new.txt\0old.txt\0UU conflict.txt\0?? new-untracked.txt\0!! ignored/\0 M unstaged.txt\0"
+        )
+        self.assertIn("new.txt", status["staged"])
+        self.assertIn("conflict.txt", status["conflicted"])
+        self.assertIn("new-untracked.txt", status["untracked"])
+        self.assertIn("ignored/", status["ignored"])
+        self.assertIn("unstaged.txt", status["unstaged"])
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup.parse_status_porcelain(b"bad")
+        self.assertEqual(
+            cleanup._parse_ls_files_verbose("h one\0S two\0s three\0H four\0"),
+            (["one", "three"], ["three", "two"]),
+        )
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._parse_ls_files_verbose("bad")
+        self.assertEqual(
+            cleanup._parse_sparse_entries("040000 abc 0\tdir/\x00100644 def 0\tfile\x00"),
+            ["dir/"],
+        )
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._parse_sparse_entries("malformed")
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._parse_remote_heads("malformed")
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._parse_remote_heads("a" * 40 + "\trefs/tags/v1")
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._parse_remote_heads("a" * 40 + "\trefs/heads/main\n" + "b" * 40 + "\trefs/heads/main")
+        self.assertEqual(cleanup._parse_branch_line("\t\t\t\t\t"), None)
+        parsed = cleanup._parse_branch_line(
+            "feature\t" + "a" * 40 + "\trefs/remotes/origin/feature\torigin\trefs/remotes/origin/other\t[gone]"
+        )
+        self.assertEqual(parsed["upstream_ref"], "other")
+        self.assertTrue(parsed["upstream_gone"])
+
+    def test_normalization_error_paths(self):
+        repo = "owner/repo"
+        self.assertFalse(cleanup._normalize_pr_entry([])["raw_valid"])
+        minimal = {
+            "number": 1, "repository": repo, "base_repository": repo,
+            "head_repository": repo, "head_ref": "f", "base_ref": "main",
+            "head_sha": "a" * 40, "state": "open", "merged": False,
+            "verified": True, "stale": False,
+        }
+        broken = dict(minimal)
+        broken.update({
+            "repository": "bad", "base_repository": None, "head_repository": None,
+            "head_ref": None, "base_ref": None, "head_sha": "bad",
+            "verified": False, "stale": True, "contradictory": True,
+            "state": "bogus", "merged": "not-bool",
+        })
+        self.assertIn("pr-evidence-unverified", cleanup._normalize_pr_entry(broken)["errors"])
+        merged_broken = dict(minimal)
+        merged_broken.update({"state": "merged", "merged": True, "merge_commit_sha": None})
+        self.assertIn("pr-merge-commit-invalid", cleanup._normalize_pr_entry(merged_broken)["errors"])
+        closed_merged = dict(minimal)
+        closed_merged.update({"state": "closed", "merged": True, "merge_commit_sha": "b" * 40})
+        self.assertTrue(cleanup._normalize_pr_entry(closed_merged)["is_merged"])
+        closed_merged_raw = dict(closed_merged)
+        closed_merged_raw.update({"merged": None, "merged_at": "2027-01-01T00:00:00Z"})
+        self.assertTrue(cleanup._normalize_pr_entry(closed_merged_raw)["is_merged"])
+
+        self.assertFalse(cleanup._normalize_stack_entry([])["active"])
+        bad_stack = cleanup._normalize_stack_entry({
+            "repository": None, "verified": False, "stale": True,
+            "contradictory": True, "active": "yes", "branches": [{"branch": "a"}, {"name": "b"}, "c", None],
+        })
+        for error in (
+            "stack-repository-identity-invalid", "stack-evidence-unverified",
+            "stack-evidence-stale", "stack-evidence-contradictory",
+            "stack-active-status-invalid", "stack-branches-invalid",
+        ):
+            self.assertIn(error, bad_stack["errors"])
+        self.assertEqual(bad_stack["branches"], ["a", "b", "c"])
+
+        for raw, expected in (
+            (None, "unavailable"), ({}, "unavailable"),
+            ({"status": "unavailable"}, "unavailable"),
+            ({"status": "available", "verified": False}, "unavailable"),
+            ({"status": "available", "verified": True, "repository": "other/repo"}, "contradiction"),
+            ({"status": "available", "verified": True, "repository": repo}, "available"),
+        ):
+            self.assertEqual(cleanup._status_block(raw, "pr", repo)["status"], expected)
+        self.assertEqual(cleanup._remote_identity(None, None)[1], "unavailable")
+        self.assertEqual(cleanup._remote_identity({"repository": "bad"}, None)[1], "unavailable")
+        verified_remote = {"repository": repo, "verified": True, "stale": False}
+        self.assertEqual(cleanup._remote_identity(verified_remote, "git@github.com:owner/repo.git")[1], None)
+        self.assertEqual(cleanup._remote_identity(verified_remote, "git@github.com:other/repo.git")[1], "unavailable")
+        patterns, valid = cleanup._policy_patterns({"protected_branches": "bad"}, ["main"])
+        self.assertFalse(valid)
+        self.assertEqual(patterns, ["main"])
+        self.assertEqual(cleanup._in_use_evidence({"in_use_worktrees": "bad"}, "in_use_worktrees"), ([], False))
+        self.assertEqual(cleanup._prune_evidence({"prune": {"worktree_metadata": "bad"}}), {"worktree_metadata": [], "remote_tracking_refs": []})
+
+    def test_evidence_error_paths_and_merged_commit_unavailable(self):
+        fixture = GitFixture(self)
+        _path, tip = fixture.add_branch("feature")
+        fixture.advance_main("squash.txt", "squash\n")
+        unknown_commit = "b" * 40
+        pr = fixture.pr(
+            number=3, head_ref="feature", head_sha=tip,
+            state="closed", merged=True, merge_commit_sha=unknown_commit,
+        )
+        plan = cleanup.plan_repository(fixture.work, fixture.external(prs=[pr]))
+        branch = find_branch(plan, "feature", "excluded")
+        self.assertIn("merge-commit-unavailable", branch["reasons"])
+
+        fixture.git("remote", "add", "broken", str(fixture.base / "does-not-exist.git"), cwd=fixture.work)
+        external = fixture.external(integration={"branch": "missing", "remote": "origin"})
+        plan = cleanup.plan_repository(fixture.work, external)
+        self.assertIn(
+            "integration-evidence-unavailable",
+            find_branch(plan, "feature", "excluded")["reasons"],
+        )
+
+        for key in ("prs", "stacks"):
+            broken_external = fixture.external()
+            broken_external[key] = "bad"
+            plan = cleanup.plan_repository(fixture.work, broken_external)
+            self.assertTrue(plan["evidence"]["pr"]["status"] in ("available", "unavailable"))
+        bad_plan_external = fixture.external()
+        bad_plan_external["freshness"] = "bad"
+        plan = cleanup.plan_repository(fixture.work, bad_plan_external)
+        self.assertIn("evidence-freshness-invalid", plan["evidence"]["worktree_block_reasons"])
+
+    def test_apply_error_paths_and_cli_formatting(self):
+        fixture = GitFixture(self)
+        path, _ = fixture.add_clean_pushed_worktree("feature")
+        plan = cleanup.plan_repository(fixture.work, fixture.external())
+        with self.assertRaisesRegex(cleanup.EvidenceError, "exactly match"):
+            cleanup.apply_plan(
+                plan, confirm_plan=plan["plan_digest"],
+                confirm_unused=[str(path), str(fixture.base / "extra")],
+                repo_path=fixture.work,
+                external_loader=lambda: fixture.external(),
+            )
+        with self.assertRaisesRegex(cleanup.EvidenceError, "invalid plan"):
+            cleanup.apply_plan([], confirm_plan="x", confirm_unused=[], repo_path=fixture.work,
+                               external_loader=lambda: fixture.external())
+
+        def broken_loader():
+            raise OSError("unavailable")
+
+        result = cleanup.apply_plan(
+            plan, confirm_plan=plan["plan_digest"], confirm_unused=[str(path)],
+            repo_path=fixture.work, external_loader=broken_loader,
+        )
+        self.assertEqual(result["actions"][0]["reason"], "evidence-unavailable")
+        self.assertIn("skipped", cleanup.format_apply_result(result))
+
+        future = fixture.freshness(
+            captured_at=(
+                datetime.datetime.now(datetime.timezone.utc)
+                + datetime.timedelta(minutes=10)
+            ).isoformat().replace("+00:00", "Z"),
+            nonce="future-nonce-123",
+        )
+        result = cleanup.apply_plan(
+            plan, confirm_plan=plan["plan_digest"], confirm_unused=[str(path)],
+            repo_path=fixture.work, external_loader=lambda: fixture.external(freshness=future),
+        )
+        self.assertEqual(result["actions"][0]["reason"], "evidence-from-future")
+
+        schema = subprocess.run(
+            ["python3", str(PLANNER_PATH), "evidence-schema", "--format", "text"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(schema.returncode, 0, schema.stderr)
+        self.assertIn("freshness", schema.stdout)
+        text_plan = cleanup.format_plan(cleanup.plan_repository(fixture.work, fixture.external()))
+        self.assertIn("Worktree removal plan", text_plan)
+
+        evidence_file = fixture.base / "evidence.json"
+        evidence_file.write_text(json.dumps(fixture.external()), encoding="utf-8")
+        bad_cli = subprocess.run(
+            ["python3", str(PLANNER_PATH), "plan", "--repo", str(fixture.work),
+             "--external-evidence", str(evidence_file), "--output", str(fixture.base / "plan.json"),
+             "--format", "bogus"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_cli.returncode, 0)
+        bad_plan_file = fixture.base / "bad-plan.json"
+        bad_plan_file.write_text("not-json", encoding="utf-8")
+        bad_apply = subprocess.run(
+            ["python3", str(PLANNER_PATH), "apply", "--repo", str(fixture.work),
+             "--plan", str(bad_plan_file), "--external-evidence", str(evidence_file),
+             "--confirm-plan", "x"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_apply.returncode, 0)
+
+
+def self_absent_path():
+    return str(Path(tempfile.gettempdir()) / "definitely-missing-cleanup-repo")
+
+
 if __name__ == "__main__":
     unittest.main()

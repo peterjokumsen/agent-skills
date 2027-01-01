@@ -35,6 +35,9 @@ REF_REMOTES = "refs/remotes/"
 SAFE_FILENAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
 SAFE_FILENAME_INDEX = {char: index for index, char in enumerate(SAFE_FILENAME_CHARS)}
 VERIFIED_REPO_PLACEHOLDER = "verified GitHub owner/repo"
+INVALID_LABEL_MESSAGE = "invalid %s"
+INVALID_BRANCH_NAME_MESSAGE = "invalid branch name"
+INVALID_REMOTE_NAME_MESSAGE = "invalid remote name"
 FRESHNESS_MAX_AGE_SECONDS = 300
 FRESHNESS_FUTURE_SKEW_SECONDS = 60
 HIDDEN_INDEX_DETAIL_KEYS = (
@@ -161,13 +164,13 @@ def _parse_iso_utc(value):
 
 def _validate_control_free(value, label, allow_tab=False):
     if not isinstance(value, str) or not value:
-        raise EvidenceError("invalid %s" % label)
+        raise EvidenceError(INVALID_LABEL_MESSAGE % label)
     for char in value:
         code = ord(char)
         if code == 0 or code == 13 or code == 10 or code == 127:
-            raise EvidenceError("invalid %s" % label)
+            raise EvidenceError(INVALID_LABEL_MESSAGE % label)
         if code < 32 and not (allow_tab and char == "\t"):
-            raise EvidenceError("invalid %s" % label)
+            raise EvidenceError(INVALID_LABEL_MESSAGE % label)
     return value
 
 
@@ -181,17 +184,17 @@ def _validate_git_arg(value):
 def _validate_branch_name(name):
     _validate_control_free(name, "branch name")
     if any(char in name for char in " ~^:?*[\\"):
-        raise EvidenceError("invalid branch name")
+        raise EvidenceError(INVALID_BRANCH_NAME_MESSAGE)
     if name.startswith(("-", "/")) or name.endswith(("/", ".", ".lock")):
-        raise EvidenceError("invalid branch name")
+        raise EvidenceError(INVALID_BRANCH_NAME_MESSAGE)
     if ".." in name or "@{" in name or "//" in name:
-        raise EvidenceError("invalid branch name")
+        raise EvidenceError(INVALID_BRANCH_NAME_MESSAGE)
     return name
 
 
 def _validate_remote_name(name):
     if not isinstance(name, str) or not REMOTE_NAME_RE.fullmatch(name):
-        raise EvidenceError("invalid remote name")
+        raise EvidenceError(INVALID_REMOTE_NAME_MESSAGE)
     return name
 
 
@@ -374,7 +377,7 @@ def _parse_remote_heads(output):
 
 def collect_remote_heads(repo, remote):
     if not isinstance(remote, str) or not REMOTE_NAME_RE.fullmatch(remote):
-        return {"status": "stale", "reason": "invalid remote name", "heads": {}}
+        return {"status": "stale", "reason": INVALID_REMOTE_NAME_MESSAGE, "heads": {}}
     try:
         result = _run_git(repo, "ls-remote", "--heads", remote, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -780,7 +783,7 @@ def _collect_remotes(repo_path):
 
 def _collect_remote_config(repo_path, remote):
     if not REMOTE_NAME_RE.fullmatch(remote):
-        return {"name": remote, "url": None, "url_error": "invalid remote name"}
+        return {"name": remote, "url": None, "url_error": INVALID_REMOTE_NAME_MESSAGE}
     try:
         url = _git_ok(repo_path, "remote", "get-url", remote).strip()
     except EvidenceError as exc:
@@ -2448,30 +2451,6 @@ def _repo_matches(fresh, planned_repo):
         fresh_repo.get(key) == planned_repo.get(key)
         for key in ("identity", "root", "git_common_dir")
     )
-
-
-def _candidate_changed_action(kind, target, fresh, section, matcher, key):
-    reasons = []
-    if section == "worktrees":
-        excluded = next(
-            (item for item in fresh["worktrees"]["excluded"] if _real(item["path"]) == key),
-            None,
-        )
-    else:
-        excluded = next(
-            (item for item in fresh["branches"]["excluded"] if item["branch"] == key),
-            None,
-        )
-    if excluded:
-        reasons = excluded.get("reasons", [])
-    action_target = target if section == "worktrees" else target
-    return {
-        "kind": kind,
-        action_target: target,
-        "status": "skipped",
-        "reason": "candidate-changed",
-        "details": {"reasons": reasons},
-    }
 
 
 def _find_fresh_worktree(fresh, path):
