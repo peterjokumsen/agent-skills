@@ -193,7 +193,12 @@ class SkillRoutingTests(unittest.TestCase):
             "before handing work back",
             "next action and who is responsible",
             "mark work done only after acceptance criteria are satisfied",
-            "report the failed update explicitly",
+            "issue handover section",
+            "chatgpt-readable record",
+            "closed-not-planned issues are not proof of completion",
+            "issue-only updates",
+            "report partial or failed synchronization explicitly",
+            "never publish private conversation links",
             "track-work",
         ):
             self.assertIn(required, lower)

@@ -126,19 +126,24 @@ Resolve actionable findings before requesting human review.
 ## Work tracking
 
 - When starting an issue, register it in the configured work tracker
-  before implementation, recording the issue, status, next action and
-  responsible party.
-- Update the tracker at meaningful milestones and before handing work
-  back: record status, blockers, outstanding findings and changed next
-  actions.
+  before implementation: apply the configured tracking label and keep
+  project fields plus the agent-managed issue handover section current
+  while preserving human-authored issue content.
+- Before handing work back, update status, next action, waiting party,
+  related issues/PRs, outstanding findings/blockers and last meaningful
+  update in both the project and the clearly marked issue handover
+  section. GitHub Issues provide the ChatGPT-readable record; the project
+  remains the visual dashboard. Use the installed `track-work` skill
+  rather than duplicating project or handover logic.
 - Always identify the next action and who is responsible for it.
 - Mark work Done only after acceptance criteria are satisfied and the
-  issue is closed; a merged PR, green checks or an open issue are not
-  proof of completion.
-- Use the installed `track-work` skill when available rather than
-  duplicating project logic. If tracking is unavailable or fails due to
-  permissions or configuration, report the failed update explicitly and
-  preserve pending changes for reconciliation; never claim success.
+  issue is closed as completed; merged PRs, green checks, open issues
+  and closed-not-planned issues are not proof of completion. Restore
+  reopened work to active tracking.
+- Use explicitly authorized issue-only updates when project access is
+  unavailable. Report partial or failed synchronization explicitly,
+  retry idempotently, and never publish private conversation links,
+  credentials or sensitive information into public issues.
 
 ## Safety and accountability
 
