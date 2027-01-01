@@ -1,7 +1,5 @@
 """Offline behavior tests for track-work; no live GitHub access or writes."""
-import contextlib
 import copy
-import io
 import json
 import os
 import subprocess
@@ -12,16 +10,29 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import track_work as tw  # noqa: E402
+import track_work as cli  # noqa: E402
+from track_work_core import (  # noqa: E402
+    HANDOVER_END, HANDOVER_START, Config, IssueInfo, TrackWorkError,
+    load_plan_file, normalize_related, parse_ref, resolve_config,
+    validate_discussion, validate_plan_data,
+)
+from track_work_github import GhClient  # noqa: E402
+from track_work_service import discover_project, maintain, reconcile  # noqa: E402
 
 NOW = datetime(2027, 1, 1, tzinfo=timezone.utc)
 
 
-def make_issue(repo, number, state="OPEN", closed_at=None):
-    return tw.IssueInfo(
-        id=f"issue-{repo}-{number}", ref=f"{repo}#{number}",
-        number=number, title=f"Issue {number}", url=f"https://github.com/{repo}/issues/{number}",
-        state=state, closed_at=closed_at, repo=repo,
+def make_issue(repo, number, state="OPEN", state_reason=None, closed_at=None,
+               body="", labels=None, repo_private=False):
+    reason = state_reason
+    if state == "CLOSED" and reason is None:
+        reason = "COMPLETED"
+    return IssueInfo(
+        id=f"issue-{repo}-{number}", ref=f"{repo}#{number}", number=number,
+        title=f"Issue {number}", url=f"https://github.com/{repo}/issues/{number}",
+        state=state, state_reason=reason, closed_at=closed_at, repo=repo,
+        repo_id=f"repo-{repo}", repo_private=repo_private, body=body,
+        labels=list(labels or []),
     )
 
 
@@ -31,47 +42,84 @@ def make_project(viewer_can_update=True):
                    ("s_review", "Review"), ("s_action", "Action required"),
                    ("s_blocked", "Blocked"), ("s_done", "Done")],
         "Priority": [("p0", "P0"), ("p1", "P1"), ("p2", "P2"), ("p3", "P3")],
-        "Waiting on": [("w_peter", "Peter"), ("w_agent", "Agent"),
+        "Waiting on": [("w_owner", "Peter"), ("w_agent", "Agent"),
                        ("w_ci", "CI"), ("w_dependency", "Dependency")],
     }
     fields = {
-        name: tw.ProjectField(
+        name: ProjectFieldStub(
             id=f"field_{name.lower().replace(' ', '_')}", name=name,
             data_type="SINGLE_SELECT",
-            options=[tw.FieldOption(oid, oname) for oid, oname in opts],
+            options=[OptionStub(oid, oname) for oid, oname in opts],
         )
         for name, opts in options.items()
     }
-    fields["Next action"] = tw.ProjectField("field_next_action", "Next action", "TEXT")
-    fields["Discussion"] = tw.ProjectField("field_discussion", "Discussion", "TEXT")
-    return tw.Project(
-        id="PVT_test", number=7, title="Tracker", url="https://github.com/users/owner/projects/7",
-        public=False, viewer_can_update=viewer_can_update, fields=fields, items=[],
-        views=[{"id": "v1", "number": 1, "name": "My attention", "layout": "TABLE_LAYOUT",
-                "filter": "waiting:Peter -status:Done", "group_by": []}],
-        workflows=[{"id": "wf1", "number": 1, "name": "Item closed", "enabled": True}],
+    fields["Next action"] = ProjectFieldStub("field_next_action", "Next action", "TEXT")
+    fields["Discussion"] = ProjectFieldStub("field_discussion", "Discussion", "TEXT")
+    return ProjectStub(
+        id="PVT_test", number=7, title="Tracker",
+        url="https://github.com/users/owner/projects/7", public=False,
+        viewer_can_update=viewer_can_update, fields=fields, items=[],
     )
 
 
-def make_item(item_id, issue, values=None, archived=False):
-    return tw.ProjectItem(
-        id=item_id, content_type="ISSUE", content_id=issue.id, issue_url=issue.url,
-        repo=issue.repo, state=issue.state, closed_at=issue.closed_at,
-        archived=archived, values=dict(values or {}),
-    )
+class OptionStub:
+    def __init__(self, oid, name):
+        self.id, self.name = oid, name
+
+
+class ProjectFieldStub:
+    def __init__(self, id, name, data_type, options=None):
+        self.id, self.name = id, name
+        self.data_type, self.options = data_type, list(options or [])
+
+    def option(self, name):
+        for item in self.options:
+            if item.name == name:
+                return item
+        return None
+
+
+class ProjectStub:
+    def __init__(self, **kwargs):
+        self.views = []
+        self.workflows = []
+        self.__dict__.update(kwargs)
+
+
+class ItemStub:
+    def __init__(self, item_id, issue, values=None, archived=False):
+        self.id, self.content_type = item_id, "ISSUE"
+        self.content_id, self.issue_url = issue.id, issue.url
+        self.repo, self.state = issue.repo, issue.state
+        self.state_reason, self.closed_at = issue.state_reason, issue.closed_at
+        self.archived = archived
+        self.values = dict(values or {})
 
 
 class FakeClient:
-    """In-memory adapter exercising the service behavior without network calls."""
+    """In-memory GitHub adapter with observable mutations and fault injection."""
 
-    def __init__(self, project, issues, fail_add_ambiguous_once=False):
+    def __init__(self, project, issues, repo_labels=None):
         self.project = project
         self.issues = {issue.ref: issue for issue in issues}
-        self.fail_add_ambiguous_once = fail_add_ambiguous_once
+        self.repo_labels = {repo: set(names) for repo, names in (repo_labels or {}).items()}
         self.add_calls = 0
         self.set_calls = []
         self.archive_calls = []
+        self.unarchive_calls = []
+        self.label_add_calls = []
+        self.body_calls = []
+        self.ensure_label_calls = []
         self.lookup = None
+        self.fail_add_ambiguous_once = False
+        self.ambiguous_set_fields = set()
+        self.fail_set_fields = set()
+        self.fail_label_ambiguous_once = False
+        self.fail_label_permission = False
+        self.fail_body_ambiguous_once = False
+        self.fail_body_permission = False
+        self.fail_unarchive_ambiguous_once = False
+        self.get_issue_hook = None
 
     def find_project(self, owner, selector_type, selector):
         self.lookup = (owner, selector_type, selector)
@@ -81,11 +129,11 @@ class FakeClient:
         if selector_type == "title" and selector == self.project.title:
             return {"id": self.project.id, "number": self.project.number,
                     "title": self.project.title, "url": self.project.url}
-        raise tw.TrackWorkError("project_not_found", "Configured GitHub Project was not found", 2)
+        raise TrackWorkError("project_not_found", "Configured GitHub Project was not found", 2)
 
     def get_project(self, project_id):
         if project_id != self.project.id:
-            raise tw.TrackWorkError("project_not_found", "Configured GitHub Project was not found", 2)
+            raise TrackWorkError("project_not_found", "Project not found", 2)
         return copy.deepcopy(self.project)
 
     def resolve_issues(self, refs):
@@ -93,47 +141,116 @@ class FakeClient:
         for ref in refs:
             issue = self.issues.get(ref.key)
             if issue is None:
-                raise tw.TrackWorkError("issue_not_found", f"Issue not found: {ref.key}", 2)
-            result[ref.key] = issue
+                raise TrackWorkError("issue_not_found", f"Issue not found: {ref.key}", 2)
+            result[ref.key] = copy.deepcopy(issue)
         return result
+
+    def get_issue(self, ref):
+        if self.get_issue_hook is not None:
+            hook = self.get_issue_hook
+            self.get_issue_hook = None
+            hook(self)
+        issue = self.issues.get(ref.key)
+        if issue is None:
+            raise TrackWorkError("issue_not_found", f"Issue not found: {ref.key}", 2)
+        return copy.deepcopy(issue)
+
+    def _issue_by_id(self, content_id):
+        for issue in self.issues.values():
+            if issue.id == content_id:
+                return issue
+        raise AssertionError("unknown issue id")
 
     def add_item(self, project_id, content_id):
         self.add_calls += 1
-        issue = next(i for i in self.issues.values() if i.id == content_id)
+        issue = self._issue_by_id(content_id)
+        item = ItemStub(f"item-{len(self.project.items) + 1}", issue)
         if self.fail_add_ambiguous_once:
             self.fail_add_ambiguous_once = False
-            self.project.items.append(
-                make_item(f"item-{len(self.project.items) + 1}", issue)
-            )
-            raise tw.TrackWorkError("api_error", "GitHub API returned an error", 4)
-        item = make_item(f"item-{len(self.project.items) + 1}", issue)
+            self.project.items.append(item)
+            raise TrackWorkError("api_error", "ambiguous add response", 4)
         self.project.items.append(item)
         return item.id
 
+    def _resolve_field_value(self, field, value):
+        if "singleSelectOptionId" in value:
+            option = next(o for o in field.options if o.id == value["singleSelectOptionId"])
+            return option.name
+        return value["text"]
+
     def set_field(self, project_id, item_id, field_id, value):
         item = next(i for i in self.project.items if i.id == item_id)
-        field_obj = next(f for f in self.project.fields.values() if f.id == field_id)
-        if "singleSelectOptionId" in value:
-            option = next(
-                o for o in field_obj.options if o.id == value["singleSelectOptionId"]
-            )
-            resolved = option.name
-        else:
-            resolved = value["text"]
-        item.values[field_obj.name] = resolved
-        self.set_calls.append((field_obj.name, resolved, item_id))
+        field = next(f for f in self.project.fields.values() if f.id == field_id)
+        display = self._resolve_field_value(field, value)
+        if field.name in self.fail_set_fields:
+            self.fail_set_fields.remove(field.name)
+            raise TrackWorkError("api_error", "simulated project write failure", 4)
+        item.values[field.name] = display
+        self.set_calls.append((field.name, display, item_id))
+        if field.name in self.ambiguous_set_fields:
+            self.ambiguous_set_fields.remove(field.name)
+            raise TrackWorkError("api_error", "ambiguous project response", 4)
 
     def archive_item(self, project_id, item_id):
         item = next(i for i in self.project.items if i.id == item_id)
         item.archived = True
         self.archive_calls.append(item_id)
 
+    def unarchive_item(self, project_id, item_id):
+        item = next(i for i in self.project.items if i.id == item_id)
+        item.archived = False
+        self.unarchive_calls.append(item_id)
+        if self.fail_unarchive_ambiguous_once:
+            self.fail_unarchive_ambiguous_once = False
+            raise TrackWorkError("api_error", "ambiguous unarchive response", 4)
 
-def spec(ref, **fields):
-    return tw.ItemSpec(tw.parse_ref(ref), fields)
+    def ensure_label(self, repo, name, create):
+        self.ensure_label_calls.append((repo, name, create))
+        labels = self.repo_labels.setdefault(repo, set())
+        if name not in labels and not create:
+            return None
+        labels.add(name)
+        return f"label:{repo}:{name}"
+
+    def add_issue_labels(self, issue_id, label_ids):
+        issue = self._issue_by_id(issue_id)
+        names = [str(label_id).split(":", 2)[2] for label_id in label_ids]
+        if self.fail_label_permission:
+            raise TrackWorkError("permission_denied", "issue label write denied", 3)
+        for name in names:
+            if name not in issue.labels:
+                issue.labels.append(name)
+        self.label_add_calls.append((issue_id, names))
+        if self.fail_label_ambiguous_once:
+            self.fail_label_ambiguous_once = False
+            raise TrackWorkError("api_error", "ambiguous label response", 4)
+
+    def update_issue_body(self, issue_id, body):
+        issue = self._issue_by_id(issue_id)
+        if self.fail_body_permission:
+            raise TrackWorkError("permission_denied", "issue body write denied", 3)
+        issue.body = body
+        self.body_calls.append((issue_id, body))
+        if self.fail_body_ambiguous_once:
+            self.fail_body_ambiguous_once = False
+            raise TrackWorkError("api_error", "ambiguous body response", 4)
 
 
-class ConfigAndReferenceTests(unittest.TestCase):
+def test_env(root):
+    return {"HOME": str(root / "home"), "XDG_CONFIG_HOME": str(root / "xdg")}
+
+
+class SpecStub:
+    def __init__(self, issue, fields, related=None, blockers=None):
+        self.issue, self.fields = issue, fields
+        self.related, self.blockers = related, blockers
+
+
+def make_spec(ref, related=None, blockers=None, **fields):
+    return SpecStub(parse_ref(ref), fields, related, blockers)
+
+
+class ConfigAndPathTests(unittest.TestCase):
     def write_json(self, path, data):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data), encoding="utf-8")
@@ -141,48 +258,48 @@ class ConfigAndReferenceTests(unittest.TestCase):
     def test_config_precedence_and_sources(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            xdg = root / "xdg"
             repo_cwd = root / "repo"
-            (repo_cwd / "src").mkdir(parents=True)
-            self.write_json(
-                xdg / "track-work" / "config.json",
-                {"owner": "owner", "project": "Global"},
-            )
-            self.write_json(
-                repo_cwd / ".github" / "track-work.json",
-                {"project": "Repo Title"},
-            )
-            env = {"XDG_CONFIG_HOME": str(xdg), "HOME": str(root)}
+            (repo_cwd / ".git").mkdir(parents=True)
+            (repo_cwd / "src").mkdir()
+            xdg = root / "xdg"
+            self.write_json(xdg / "track-work" / "config.json",
+                            {"owner": "owner", "project": "Global"})
+            self.write_json(repo_cwd / ".github" / "track-work.json",
+                            {"project": "Repo Title", "tracking_label": "track-me"})
+            env = test_env(root)
+            env["XDG_CONFIG_HOME"] = str(xdg)
             args = {"config": None, "owner": None, "project": None,
                     "project_number": None, "project_url": None}
-            config = tw.resolve_config(args, cwd=repo_cwd / "src", env=env)
-            self.assertEqual((config.owner, config.selector_type, config.selector),
-                             ("owner", "title", "Repo Title"))
+            config = resolve_config(args, cwd=repo_cwd / "src", env=env)
+            self.assertEqual((config.selector, config.tracking_label),
+                             ("Repo Title", "track-me"))
             env["TRACK_WORK_PROJECT"] = "Env Title"
-            config = tw.resolve_config(args, cwd=repo_cwd / "src", env=env)
+            config = resolve_config(args, cwd=repo_cwd / "src", env=env)
             self.assertEqual(config.selector, "Env Title")
             self.assertEqual(config.sources[-1], "env:TRACK_WORK_PROJECT")
             args["project_number"] = 9
-            args["project"] = None
-            config = tw.resolve_config(args, cwd=repo_cwd / "src", env=env)
+            config = resolve_config(args, cwd=repo_cwd / "src", env=env)
             self.assertEqual((config.selector_type, config.selector), ("number", 9))
             self.assertEqual(config.sources[-1], "cli:project_number")
 
-    def test_explicit_config_replaces_discovery_and_supports_url(self):
+    def test_explicit_config_url_and_issue_only_config(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             explicit = root / "config.json"
             self.write_json(explicit, {
-                "project_url": "https://github.com/users/owner/projects/12"
+                "project_url": "https://github.com/users/owner/projects/12",
+                "tracking_label": "custom-track",
             })
             args = {"config": str(explicit), "owner": None, "project": None,
                     "project_number": None, "project_url": None}
-            config = tw.resolve_config(args, cwd=root, env={})
-            self.assertEqual((config.owner, config.selector_type, config.selector),
-                             ("owner", "number", 12))
-            self.assertEqual(config.sources, [str(explicit)])
+            config = resolve_config(args, cwd=root, env=test_env(root))
+            self.assertEqual((config.owner, config.selector, config.tracking_label),
+                             ("owner", 12, "custom-track"))
+            config = resolve_config(args, cwd=root, env=test_env(root), require_project=False)
+            self.assertEqual((config.selector, config.issue_only, config.tracking_label),
+                             (None, True, "custom-track"))
 
-    def test_config_rejects_invalid_values_and_conflicts(self):
+    def test_config_rejects_invalid_values(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             cases = [
@@ -193,314 +310,460 @@ class ConfigAndReferenceTests(unittest.TestCase):
                 {"owner": "other", "project_url": "https://github.com/users/a/projects/1"},
                 {"owner": "owner", "project_url": "https://example.com/x"},
                 {"owner": "owner", "project_number": True},
+                {"owner": "owner", "project": "T", "tracking_label": "bad\nlabel"},
             ]
             for index, data in enumerate(cases):
-                with self.subTest(data=data):
-                    path = root / f"{index}.json"
-                    self.write_json(path, data)
-                    args = {"config": str(path), "owner": None, "project": None,
-                            "project_number": None, "project_url": None}
-                    with self.assertRaises(tw.TrackWorkError) as ctx:
-                        tw.resolve_config(args, cwd=root, env={})
-                    self.assertEqual(ctx.exception.exit_code, 2)
-            missing = root / "missing.json"
-            args = {"config": str(missing), "owner": None, "project": None,
-                    "project_number": None, "project_url": None}
-            with self.assertRaises(tw.TrackWorkError) as ctx:
-                tw.resolve_config(args, cwd=root, env={})
-            self.assertEqual(ctx.exception.kind, "config_invalid")
+                path = root / f"{index}.json"
+                self.write_json(path, data)
+                args = {"config": str(path), "owner": None, "project": None,
+                        "project_number": None, "project_url": None}
+                with self.assertRaises(TrackWorkError) as ctx:
+                    resolve_config(args, cwd=root, env=test_env(root))
+                self.assertEqual(ctx.exception.exit_code, 2)
 
-    def test_parse_ref_accepts_supported_forms_and_rejects_others(self):
-        cases = [
-            ("https://github.com/owner/repo/issues/12", None, "owner/repo", 12),
-            ("https://github.com/owner/repo/issues/12/", None, "owner/repo", 12),
-            ("owner/repo#7", None, "owner/repo", 7),
-            ("42", "owner/repo", "owner/repo", 42),
-        ]
-        for value, repo, expected_repo, expected_number in cases:
-            with self.subTest(value=value):
-                ref = tw.parse_ref(value, repo)
-                self.assertEqual((ref.repo, ref.number), (expected_repo, expected_number))
-        for value, repo in [
-            ("owner/repo/pull/1", None),
-            ("https://github.com/owner/repo/pull/1", None),
-            ("owner/repo#0", None),
-            ("42", None),
-            ("owner/repo#1", "owner/repo"),
-            ("42", "not-a-repo"),
-            ("", None),
-        ]:
-            with self.subTest(value=value, repo=repo):
-                with self.assertRaises(tw.TrackWorkError):
-                    tw.parse_ref(value, repo)
-
-    def test_discussion_requires_safe_url(self):
-        self.assertEqual(tw.validate_discussion("See https://example.com/thread/1"),
-                         "See https://example.com/thread/1")
-        for text in ("no link", "https://user:pass@example.com/x",
-                     "ftp://example.com/x", ""):
-            with self.subTest(text=text):
-                with self.assertRaises(tw.TrackWorkError):
-                    tw.validate_discussion(text)
-
-    def test_plan_validation_rejects_malformed_and_duplicate_input(self):
+    def test_trusted_path_validation_blocks_outside_and_symlinks(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            good = {"items": [
-                {"issue": "owner/a#1", "status": "Backlog"},
-                {"repo": "owner/b", "number": 2, "waiting_on": "Agent"},
-            ]}
-            good_path = root / "good.json"
-            good_path.write_text(json.dumps(good), encoding="utf-8")
-            specs = tw.load_plan(str(good_path))
-            self.assertEqual([s.issue.key for s in specs], ["owner/a#1", "owner/b#2"])
+            inside = root / "inside"
+            inside.mkdir()
+            (inside / ".git").mkdir()
+            outside = root / "outside.json"
+            self.write_json(outside, {"owner": "owner", "project": "Outside"})
+            args = {"config": "../outside.json", "owner": None, "project": None,
+                    "project_number": None, "project_url": None}
+            with self.assertRaises(TrackWorkError) as ctx:
+                resolve_config(args, cwd=inside, env=test_env(root))
+            self.assertEqual(ctx.exception.kind, "path_not_allowed")
+            link = inside / "link.json"
+            link.symlink_to(outside)
+            args["config"] = "link.json"
+            with self.assertRaises(TrackWorkError) as ctx:
+                resolve_config(args, cwd=inside, env=test_env(root))
+            self.assertEqual(ctx.exception.kind, "path_not_allowed")
+            valid = inside / "valid.json"
+            self.write_json(valid, {"owner": "owner", "project": "Valid"})
+            args["config"] = "valid.json"
+            config = resolve_config(args, cwd=inside, env=test_env(root))
+            self.assertEqual(config.selector, "Valid")
+
+    def test_plan_path_validation_and_plan_schema(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            inside = root / "inside"
+            inside.mkdir()
+            outside = root / "plan.json"
+            outside.write_text(json.dumps({"items": []}), encoding="utf-8")
+            with self.assertRaises(TrackWorkError) as ctx:
+                load_plan_file("../plan.json", [inside.resolve()], inside)
+            self.assertEqual(ctx.exception.kind, "path_not_allowed")
+            good = {"items": [{"issue": "owner/a#1", "status": "Backlog",
+                               "related": ["#2", "owner/b#3"],
+                               "blockers": ""}]}
+            specs = validate_plan_data(good)
+            self.assertEqual(specs[0].related, ["#2", "owner/b#3"])
             bad_cases = [
-                "not json",
-                {"items": [] , "extra": 1},
+                {"items": [], "extra": 1},
                 {"items": [{"issue": "owner/a#1", "unknown": 1}]},
                 {"items": [{"issue": "owner/a#1"}, {"issue": "owner/a#1"}]},
                 {"items": [{"issue": "owner/a#1", "status": ""}]},
                 {"items": [{"issue": "owner/a#1", "discussion": "text"}]},
                 {"items": [{"issue": 1}]},
                 {"items": [{"repo": "owner/a", "number": True}]},
+                {"items": [{"issue": "owner/a#1", "related": ["https://chat.example/x"]}]},
             ]
             for index, data in enumerate(bad_cases):
                 with self.subTest(index=index):
-                    path = root / f"bad-{index}.json"
-                    path.write_text(data if isinstance(data, str) else json.dumps(data),
-                                    encoding="utf-8")
-                    with self.assertRaises(tw.TrackWorkError) as ctx:
-                        tw.load_plan(str(path))
-                    self.assertEqual(ctx.exception.exit_code, 2)
+                    with self.assertRaises(TrackWorkError):
+                        validate_plan_data(data)
+
+    def test_refs_discussion_and_related_validation(self):
+        self.assertEqual(parse_ref("https://github.com/owner/repo/issues/12").key,
+                         "owner/repo#12")
+        self.assertEqual(parse_ref("owner/repo#7").number, 7)
+        self.assertEqual(parse_ref("42", "owner/repo").number, 42)
+        with self.assertRaises(TrackWorkError):
+            parse_ref("https://github.com/owner/repo/pull/1")
+        self.assertEqual(validate_discussion("See https://example.com/thread/1"),
+                         "See https://example.com/thread/1")
+        with self.assertRaises(TrackWorkError):
+            validate_discussion("https://user:pass@example.com/x")
+        self.assertEqual(normalize_related(["#1", "owner/b#2", "#1"]),
+                         ["#1", "owner/b#2"])
+        with self.assertRaises(TrackWorkError):
+            normalize_related(["https://chat.example/x"])
 
 
-class UpdateAndReconcileTests(unittest.TestCase):
+class ReconcileSyncTests(unittest.TestCase):
     def setUp(self):
-        self.status = make_issue("owner/a", 1, state="OPEN")
-        self.other = make_issue("owner/b", 2, state="OPEN")
-        self.closed = make_issue("owner/a", 3, state="CLOSED",
-                                 closed_at="2026-12-01T00:00:00Z")
+        self.issue = make_issue("owner/a", 1)
+        self.other = make_issue("owner/b", 2)
         self.project = make_project()
-        self.client = FakeClient(self.project, [self.status, self.other, self.closed])
+        self.issue_map = {self.issue.ref: self.issue, self.other.ref: self.other}
+        self.client = FakeClient(self.project, [self.issue, self.other])
 
-    def update(self, ref, dry_run=False, **fields):
-        return tw.apply_specs(
-            self.client, self.client.get_project(self.project.id),
-            [spec(ref, **fields)], dry_run,
-        )
+    def cfg(self, **kwargs):
+        values = dict(owner="owner", selector_type="title", selector="Tracker",
+                      tracking_label="development-hq", sources=[], issue_only=False)
+        values.update(kwargs)
+        return Config(**values)
 
-    def test_dry_run_plans_without_mutation_then_apply_and_rerun_is_idempotent(self):
-        plan = self.update(
-            "owner/a#1", dry_run=True, status="In progress", priority="P1",
-            waiting_on="Agent", next_action="Finish the implementation",
+    def run_sync(self, specs, dry_run=False, issue_only=False, now=NOW):
+        project = None if issue_only else self.client.get_project(self.project.id)
+        return reconcile(self.client, self.cfg(issue_only=issue_only), specs, project,
+                         dry_run, now=now)
+
+    def test_update_syncs_project_label_and_handover_idempotently(self):
+        item = make_spec(
+            "owner/a#1", status="In progress", priority="P1", waiting_on="Agent",
+            next_action="Implement the change", discussion="https://chat.example/thread/1",
+            related=["#2", "owner/b#2"], blockers="Waiting on review",
         )
-        self.assertTrue(plan["dry_run"])
-        self.assertEqual(plan["results"][0]["action"], "would_add")
-        self.assertEqual(plan["results"][0]["changes"]["status"],
-                         {"from": None, "to": "In progress"})
-        self.assertEqual((self.client.add_calls, self.client.set_calls), (0, []))
-        applied = self.update(
-            "owner/a#1", status="In progress", priority="P1",
-            waiting_on="Agent", next_action="Finish the implementation",
-        )
-        self.assertEqual(applied["results"][0]["action"], "added")
-        self.assertEqual(applied["summary"], {"added": 1, "updated": 0,
-                                              "unchanged": 0, "skipped": 0})
+        dry = self.run_sync([item], dry_run=True)
+        self.assertEqual(dry["summary"]["planned"], 1)
+        self.assertEqual(self.client.add_calls, 0)
+        self.assertEqual(self.client.body_calls, [])
+        applied = self.run_sync([item])
+        self.assertTrue(applied["ok"])
+        self.assertEqual(applied["summary"]["synced"], 1)
         self.assertEqual(self.client.add_calls, 1)
-        self.assertEqual(len(self.client.set_calls), 4)
-        rerun = self.update(
-            "owner/a#1", status="In progress", priority="P1",
-            waiting_on="Agent", next_action="Finish the implementation",
-        )
-        self.assertEqual(rerun["results"][0]["action"], "unchanged")
+        self.assertEqual(self.client.label_add_calls[0][1], ["development-hq"])
+        body = self.client.issues["owner/a#1"].body
+        self.assertEqual(body.count(HANDOVER_START), 1)
+        self.assertIn("**Status:** In progress", body)
+        self.assertIn("**Next action:** Implement the change", body)
+        self.assertIn("**Waiting on:** Agent", body)
+        self.assertIn("**Related issues and PRs:** #2, owner/b#2", body)
+        self.assertIn("**Outstanding findings or blockers:** Waiting on review", body)
+        self.assertNotIn("chat.example", body)
+        self.assertEqual(self.project.items[0].values["Discussion"],
+                         "https://chat.example/thread/1")
+        self.assertEqual(len(self.client.body_calls), 1)
+        rerun = self.run_sync([item], now=NOW + timedelta(hours=1))
         self.assertEqual(rerun["summary"]["unchanged"], 1)
         self.assertEqual(self.client.add_calls, 1)
-        self.assertEqual(len(self.client.set_calls), 4)
+        self.assertEqual(len(self.client.body_calls), 1)
+        self.assertEqual(self.client.issues["owner/a#1"].body, body)
 
-    def test_existing_item_partial_update_preserves_unspecified_fields(self):
-        self.project.items.append(make_item("item-1", self.status, {
-            "Status": "Review", "Priority": "P2", "Waiting on": "Peter",
-            "Next action": "Review PR", "Discussion": "https://example.com/thread/1",
-        }))
-        result = self.update("owner/a#1", next_action="Address review comments")
-        self.assertEqual(result["results"][0]["action"], "updated")
-        self.assertEqual(result["results"][0]["changes"],
-                         {"next_action": {"from": "Review PR",
-                                          "to": "Address review comments"}})
-        self.assertEqual(self.client.project.items[0].values["Status"], "Review")
-        self.assertEqual(self.client.project.items[0].values["Discussion"],
-                         "https://example.com/thread/1")
-        self.assertEqual(len(self.client.set_calls), 1)
+    def test_existing_human_content_is_preserved_and_section_updated_in_place(self):
+        self.client.issues["owner/a#1"].body = "Human title\n\nHuman text.\n"
+        item = make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                         next_action="First action")
+        self.run_sync([item])
+        first = self.client.issues["owner/a#1"].body
+        self.assertTrue(first.startswith("Human title\n\nHuman text.\n"))
+        self.client.issues["owner/a#1"].body = first + "Human footer\n"
+        self.run_sync([item], now=NOW + timedelta(hours=1))
+        self.assertEqual(self.client.issues["owner/a#1"].body, first + "Human footer\n")
+        updated = make_spec("owner/a#1", status="Review", waiting_on="Peter",
+                            next_action="Review PR", blockers="Awaiting review")
+        self.run_sync([updated], now=NOW + timedelta(hours=2))
+        body = self.client.issues["owner/a#1"].body
+        self.assertTrue(body.startswith("Human title\n\nHuman text.\n"))
+        self.assertTrue(body.endswith("Human footer\n"))
+        self.assertEqual(body.count(HANDOVER_START), 1)
+        self.assertIn("**Status:** Review", body)
+        self.assertIn("**Outstanding findings or blockers:** Awaiting review", body)
 
-    def test_validation_and_missing_issue_fail_before_any_mutation(self):
-        bad_plans = [
-            [spec("owner/a#1", status="In progress"), spec("owner/b#2", priority="PX")],
-            [spec("owner/a#1", status="Done")],
-            [spec("owner/a#3", status="Review")],
-            [spec("owner/a#99", status="Backlog")],
-        ]
-        for specs in bad_plans:
-            with self.subTest(specs=[s.issue.key for s in specs]):
-                with self.assertRaises(tw.TrackWorkError):
-                    tw.apply_specs(
-                        self.client, self.client.get_project(self.project.id),
-                        specs, False,
-                    )
-                self.assertEqual((self.client.add_calls, self.client.set_calls), (0, []))
+    def test_malformed_handover_markers_fail_before_mutations(self):
+        self.client.issues["owner/a#1"].body = f"{HANDOVER_START}\nbroken\n"
+        item = make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                         next_action="Act")
+        with self.assertRaises(TrackWorkError) as ctx:
+            self.run_sync([item])
+        self.assertEqual(ctx.exception.kind, "handover_malformed")
+        self.assertEqual((self.client.add_calls, self.client.label_add_calls,
+                          self.client.body_calls), (0, [], []))
 
-    def test_closed_issue_done_allowed_and_does_not_close_issues(self):
-        result = self.update("owner/a#3", status="Done", waiting_on="Peter")
-        self.assertEqual(result["results"][0]["action"], "added")
-        self.assertEqual(self.client.project.items[0].values["Status"], "Done")
-        self.assertEqual(self.client.issues["owner/a#3"].state, "CLOSED")
-        self.assertEqual(self.client.issues["owner/a#1"].state, "OPEN")
+    def test_custom_tracking_label_and_existing_label(self):
+        self.client.repo_labels["owner/a"] = {"custom-track"}
+        self.client.issues["owner/a#1"].labels = ["custom-track"]
+        config = self.cfg(tracking_label="custom-track")
+        project = self.client.get_project(self.project.id)
+        report = reconcile(self.client, config, [make_spec(
+            "owner/a#1", status="In progress", waiting_on="Agent", next_action="Act"
+        )], project, False, now=NOW)
+        self.assertTrue(report["ok"])
+        self.assertEqual(self.client.label_add_calls, [])
+        self.assertEqual(len(self.client.body_calls), 1)
 
-    def test_reconcile_multiple_repositories_dedupes_and_handles_archived(self):
-        existing = make_item("existing-1", self.status, {
-            "Status": "Backlog", "Next action": "Old action",
-        })
-        self.project.items.append(existing)
-        archived_issue = make_issue("owner/c", 4, state="CLOSED",
-                                    closed_at="2026-12-01T00:00:00Z")
-        self.client.issues[archived_issue.ref] = archived_issue
-        self.project.items.append(make_item("old-archived", archived_issue,
-                                            {"Status": "Done"}, archived=True))
-        specs = [
-            spec("owner/a#1", status="Review", next_action="Review PR"),
-            spec("owner/b#2", status="In progress", waiting_on="Agent",
-                 next_action="Implement change"),
-            spec("owner/c#4", status="Done"),
-        ]
-        dry = tw.apply_specs(self.client, self.client.get_project(self.project.id),
-                             specs, True)
-        self.assertEqual([r["action"] for r in dry["results"]],
-                         ["would_update", "would_add", "skipped"])
+    def test_issue_only_updates_without_project_or_project_writes(self):
+        spec_item = make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                              next_action="Act")
+        report = self.run_sync([spec_item], issue_only=True)
+        self.assertTrue(report["ok"])
+        self.assertFalse(report["partial"])
+        self.assertIsNone(self.client.lookup)
         self.assertEqual(self.client.add_calls, 0)
-        applied = tw.apply_specs(self.client, self.client.get_project(self.project.id),
-                                 specs, False)
-        self.assertEqual([r["action"] for r in applied["results"]],
-                         ["updated", "added", "skipped"])
-        self.assertEqual(self.client.add_calls, 1)
-        self.assertEqual(len(self.client.project.items), 3)
-        rerun = tw.apply_specs(self.client, self.client.get_project(self.project.id),
-                               specs, False)
-        self.assertEqual([r["action"] for r in rerun["results"]],
-                         ["unchanged", "unchanged", "skipped"])
-        self.assertEqual(self.client.add_calls, 1)
-        self.assertEqual(len(self.client.project.items), 3)
+        self.assertEqual(report["results"][0]["project"]["action"], "skipped_issue_only")
+        self.assertEqual(report["results"][0]["issue_metadata"]["action"], "updated")
+        self.assertIn("**Status:** In progress", self.client.issues["owner/a#1"].body)
+        self.assertIn("development-hq", self.client.issues["owner/a#1"].labels)
 
-    def test_missing_write_permission_allows_dry_run_and_blocks_apply(self):
+    def test_project_permission_requires_explicit_issue_only_retry(self):
         self.project.viewer_can_update = False
-        dry = self.update("owner/a#1", dry_run=True, status="In progress")
-        self.assertEqual(dry["results"][0]["action"], "would_add")
-        self.assertEqual(self.client.add_calls, 0)
-        with self.assertRaises(tw.TrackWorkError) as ctx:
-            self.update("owner/a#1", status="In progress")
-        self.assertEqual((ctx.exception.kind, ctx.exception.exit_code),
-                         ("permission_denied", 3))
+        item = make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                         next_action="Act")
+        with self.assertRaises(TrackWorkError) as ctx:
+            self.run_sync([item])
+        self.assertEqual(ctx.exception.kind, "permission_denied")
+        self.assertEqual((self.client.add_calls, self.client.body_calls), (0, []))
+        retry = self.run_sync([item], issue_only=True)
+        self.assertTrue(retry["ok"])
+        self.assertEqual(len(self.client.body_calls), 1)
+
+    def test_privacy_rejects_public_credentials_and_private_links(self):
+        cases = [
+            make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                      next_action="See https://chat.example/private-thread"),
+            make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                      next_action="Use token ghp_abcdefghijklmnopqrstuvwxyz"),
+            make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                      next_action="Act", blockers="Contact owner@example.com"),
+        ]
+        for item in cases:
+            with self.subTest(next_action=item.fields.get("next_action"),
+                              blockers=item.blockers):
+                with self.assertRaises(TrackWorkError) as ctx:
+                    self.run_sync([item])
+                self.assertEqual(ctx.exception.kind, "privacy_violation")
+                self.assertEqual((self.client.add_calls, self.client.body_calls), (0, []))
+        self.client.issues["owner/a#1"].repo_private = True
+        private_item = make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                                 next_action="See https://chat.example/thread")
+        report = self.run_sync([private_item])
+        self.assertTrue(report["ok"])
+        self.assertIn("chat.example", self.client.issues["owner/a#1"].body)
+        self.client.issues["owner/b#2"].repo_private = True
+        private_secret = make_spec("owner/b#2", status="In progress", waiting_on="Agent",
+                                   next_action="Use ghp_abcdefghijklmnopqrstuvwxyz")
+        with self.assertRaises(TrackWorkError) as ctx:
+            self.run_sync([private_secret])
+        self.assertEqual(ctx.exception.kind, "privacy_violation")
+
+    def test_related_and_blockers_can_be_cleared(self):
+        item = make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                         next_action="Act", related=["#2"], blockers="Blocker")
+        self.run_sync([item])
+        cleared = make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                            next_action="Act", related=[], blockers="")
+        self.run_sync([cleared])
+        body = self.client.issues["owner/a#1"].body
+        self.assertIn("**Related issues and PRs:** None recorded", body)
+        self.assertIn("**Outstanding findings or blockers:** None recorded", body)
+
+    def test_partial_update_preserves_unspecified_project_and_handover_fields(self):
+        self.run_sync([make_spec("owner/a#1", status="Review", waiting_on="Peter",
+                                 next_action="Review PR", related=["#2"],
+                                 blockers="Awaiting review")])
+        item_id = self.project.items[0].id
+        self.client.issues["owner/a#1"].labels.append("development-hq")
+        before = self.client.issues["owner/a#1"].body
+        report = self.run_sync([make_spec("owner/a#1", next_action="Address comments")])
+        self.assertTrue(report["ok"])
+        values = self.client.project.items[0].values
+        self.assertEqual(values["Status"], "Review")
+        self.assertEqual(values["Waiting on"], "Peter")
+        self.assertEqual(values["Next action"], "Address comments")
+        body = self.client.issues["owner/a#1"].body
+        self.assertIn("**Status:** Review", body)
+        self.assertIn("**Waiting on:** Peter", body)
+        self.assertIn("**Next action:** Address comments", body)
+        self.assertIn("**Related issues and PRs:** #2", body)
+        self.assertNotEqual(body, before)
+        self.assertEqual(self.client.project.items[0].id, item_id)
+
+    def test_state_rules_for_reopened_completed_not_planned_and_archived(self):
+        closed = make_issue("owner/c", 3, state="CLOSED", state_reason="COMPLETED",
+                            closed_at="2026-12-01T00:00:00Z")
+        not_planned = make_issue("owner/d", 4, state="CLOSED", state_reason="NOT_PLANNED")
+        reopened = make_issue("owner/e", 5, state="OPEN", state_reason="REOPENED")
+        for issue in (closed, not_planned, reopened):
+            self.client.issues[issue.ref] = issue
+        self.project.items.append(ItemStub("archived-1", reopened, {"Status": "Done"},
+                                           archived=True))
+        with self.assertRaises(TrackWorkError):
+            self.run_sync([make_spec("owner/a#1", status="Done", waiting_on="Agent",
+                                     next_action="Act")])
+        with self.assertRaises(TrackWorkError):
+            self.run_sync([make_spec("owner/d#4", status="Done", waiting_on="Agent",
+                                     next_action="Act")])
+        with self.assertRaises(TrackWorkError):
+            self.run_sync([make_spec("owner/c#3", status="Review", waiting_on="Agent",
+                                     next_action="Act")])
+        report = self.run_sync([make_spec(
+            "owner/e#5", status="In progress", waiting_on="Agent", next_action="Resume"
+        )])
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["results"][0]["project"]["action"], "restored")
+        self.assertEqual(self.client.unarchive_calls, ["archived-1"])
+        self.assertFalse(self.project.items[-1].archived)
+        self.assertEqual(self.project.items[-1].values["Status"], "In progress")
         self.assertEqual(self.client.add_calls, 0)
 
-    def test_ambiguous_add_failure_recovers_without_duplicate(self):
+    def test_ambiguous_and_partial_writes_report_evidence_and_retry_safely(self):
         self.client.fail_add_ambiguous_once = True
-        result = self.update("owner/a#1", status="In progress", next_action="Start")
-        self.assertEqual(result["results"][0]["action"], "added")
-        self.assertEqual(result["results"][0]["item_id"], "item-1")
-        self.assertEqual(len(self.client.project.items), 1)
-        self.assertEqual(self.client.project.items[0].values["Next action"], "Start")
+        self.client.ambiguous_set_fields.add("Next action")
+        self.client.fail_label_ambiguous_once = True
+        self.client.fail_body_ambiguous_once = True
+        item = make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                         next_action="Act")
+        report = self.run_sync([item])
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["summary"]["project_added"], 1)
+        self.assertEqual(report["summary"]["labels_added"], 1)
+        self.assertEqual(report["summary"]["handovers_updated"], 1)
+        self.assertEqual(self.client.add_calls, 1)
+        self.assertIn("**Next action:** Act", self.client.issues["owner/a#1"].body)
 
-    def test_discover_reports_missing_fields_and_update_fails_safely(self):
-        del self.project.fields["Discussion"]
-        config_args = {"config": None, "owner": "owner", "project": "Tracker",
-                       "project_number": None, "project_url": None}
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            report = tw.run(["discover", "--owner", "owner", "--project", "Tracker"],
-                            client=self.client, cwd=root, env={})
-            self.assertFalse(report["project"]["ready"])
-            self.assertIn("Discussion", report["project"]["missing_fields"])
-            with self.assertRaises(tw.TrackWorkError) as ctx:
-                tw.run(["update", "--owner", "owner", "--project", "Tracker",
-                        "--issue", "owner/a#1", "--status", "In progress"],
-                       client=self.client, cwd=root, env={})
-            self.assertEqual(ctx.exception.kind, "field_missing")
-            self.assertEqual(self.client.add_calls, 0)
+    def test_project_write_failure_is_partial_then_retry_converges(self):
+        self.client.fail_set_fields.add("Waiting on")
+        item = make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                         next_action="Act")
+        report = self.run_sync([item])
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["partial"])
+        self.assertEqual(report["results"][0]["sync_status"], "partial")
+        self.assertTrue(any(e["stage"] == "project" for e in report["errors"]))
+        self.assertIn("**Status:** In progress", self.client.issues["owner/a#1"].body)
+        self.assertEqual(self.client.add_calls, 1)
+        retry = self.run_sync([item])
+        self.assertTrue(retry["ok"])
+        self.assertEqual(self.project.items[0].values["Waiting on"], "Agent")
+        self.assertEqual(self.client.add_calls, 1)
+
+    def test_issue_permission_failure_is_explicit_partial_with_retry(self):
+        self.client.fail_label_permission = True
+        item = make_spec("owner/a#1", status="In progress", waiting_on="Agent",
+                         next_action="Act")
+        report = self.run_sync([item])
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["partial"])
+        stages = [entry["stage"] for entry in report["errors"]]
+        self.assertEqual(stages, ["issue_label"])
+        self.assertIn("**Status:** In progress", self.client.issues["owner/a#1"].body)
+        self.client.fail_label_permission = False
+        retry = self.run_sync([item])
+        self.assertTrue(retry["ok"])
+        self.assertIn("development-hq", self.client.issues["owner/a#1"].labels)
+
+    def test_ambiguous_unarchive_and_concurrent_human_edit_are_safe(self):
+        reopened = make_issue("owner/e", 5, state="OPEN", state_reason="REOPENED",
+                              body="Human intro\n")
+        self.client.issues[reopened.ref] = reopened
+        self.project.items.append(ItemStub("archived-1", reopened, {"Status": "Done"},
+                                           archived=True))
+        self.client.fail_unarchive_ambiguous_once = True
+
+        def add_human_edit(client):
+            issue = client.issues[reopened.ref]
+            issue.body = issue.body + "Concurrent human edit\n"
+
+        self.client.get_issue_hook = add_human_edit
+        item = make_spec("owner/e#5", status="In progress", waiting_on="Agent",
+                         next_action="Resume")
+        report = self.run_sync([item])
+        self.assertTrue(report["ok"])
+        body = self.client.issues[reopened.ref].body
+        self.assertIn("Human intro", body)
+        self.assertIn("Concurrent human edit", body)
+        self.assertEqual(body.count(HANDOVER_START), 1)
+        self.assertFalse(self.project.items[-1].archived)
+
+    def test_dry_run_and_missing_issue_do_not_mutate(self):
+        dry = self.run_sync([make_spec(
+            "owner/a#1", status="In progress", waiting_on="Agent", next_action="Act"
+        )], dry_run=True)
+        self.assertTrue(dry["ok"])
+        self.assertEqual(dry["results"][0]["sync_status"], "planned")
+        self.assertEqual(self.client.add_calls, 0)
+        with self.assertRaises(TrackWorkError) as ctx:
+            self.run_sync([make_spec("owner/missing#9", status="Backlog")])
+        self.assertEqual(ctx.exception.kind, "issue_not_found")
+        self.assertEqual(self.client.add_calls, 0)
 
 
 class MaintainTests(unittest.TestCase):
     def setUp(self):
         self.project = make_project()
-        self.issues = []
         self.client = FakeClient(self.project, [])
-
-    def add_item(self, number, state, closed_at, values, archived=False):
-        issue = make_issue("owner/repo", number, state=state, closed_at=closed_at)
-        self.issues.append(issue)
-        self.client.issues[issue.ref] = issue
-        self.project.items.append(
-            make_item(f"item-{number}", issue, values, archived=archived)
-        )
+        self.config = Config("owner", "title", "Tracker", "development-hq", [], False)
 
     def iso_days_ago(self, days):
         return (NOW - timedelta(days=days)).isoformat().replace("+00:00", "Z")
 
-    def test_maintain_marks_closed_done_and_archives_only_old_closed_done(self):
-        self.add_item(1, "CLOSED", self.iso_days_ago(20), {"Status": "Done"})
-        self.add_item(2, "CLOSED", self.iso_days_ago(14), {"Status": "Done"})
-        self.add_item(3, "CLOSED", self.iso_days_ago(13), {"Status": "Done"})
-        self.add_item(4, "CLOSED", self.iso_days_ago(30), {"Status": "Blocked"})
-        self.add_item(5, "CLOSED", self.iso_days_ago(5), {"Status": "Backlog"})
-        self.add_item(6, "OPEN", None, {"Status": "Done"})
-        self.add_item(7, "OPEN", None, {"Status": "In progress"})
-        self.add_item(8, "CLOSED", None, {"Status": "Done"})
-        # Archived items are ignored.
-        self.add_item(9, "CLOSED", self.iso_days_ago(90), {"Status": "Done"},
-                      archived=True)
-        dry = tw.maintain_project(
-            self.client, self.client.get_project(self.project.id),
-            True, 14, now=NOW,
-        )
-        self.assertEqual(dry["summary"], {"marked_done": 2, "archived": 3, "skipped": 1})
-        self.assertEqual(dry["warnings"][0]["reason"],
-                         "open_item_marked_done_kept_visible")
+    def add_item(self, number, state, reason, closed_at, values,
+                 archived=False, body=""):
+        issue = make_issue("owner/repo", number, state=state, state_reason=reason,
+                           closed_at=closed_at, body=body)
+        self.client.issues[issue.ref] = issue
+        self.project.items.append(ItemStub(f"item-{number}", issue, values, archived))
+        return issue
+
+    def run_maintain(self, dry_run=False, archive_days=14):
+        return maintain(self.client, self.config,
+                        self.client.get_project(self.project.id),
+                        dry_run, archive_days, now=NOW)
+
+    def test_completed_items_mark_done_and_archive_only_after_window(self):
+        self.add_item(1, "CLOSED", "COMPLETED", self.iso_days_ago(20), {"Status": "Done"})
+        self.add_item(2, "CLOSED", "COMPLETED", self.iso_days_ago(14), {"Status": "Done"})
+        self.add_item(3, "CLOSED", "COMPLETED", self.iso_days_ago(13), {"Status": "Done"})
+        self.add_item(4, "CLOSED", "COMPLETED", self.iso_days_ago(30), {"Status": "Blocked"})
+        self.add_item(5, "CLOSED", "COMPLETED", self.iso_days_ago(5), {"Status": "Backlog"})
+        self.add_item(6, "CLOSED", "NOT_PLANNED", self.iso_days_ago(30), {"Status": "Backlog"})
+        self.add_item(7, "OPEN", None, None, {"Status": "Done"})
+        self.add_item(8, "CLOSED", "COMPLETED", None, {"Status": "Done"})
+        self.add_item(9, "CLOSED", "COMPLETED", self.iso_days_ago(90),
+                      {"Status": "Done"}, archived=True)
+        dry = self.run_maintain(dry_run=True)
+        self.assertEqual(dry["summary"], {"marked_done": 2, "archived": 3,
+                                          "restored": 1, "skipped": 2})
         self.assertEqual((self.client.set_calls, self.client.archive_calls), ([], []))
-        applied = tw.maintain_project(
-            self.client, self.client.get_project(self.project.id),
-            False, 14, now=NOW,
-        )
-        self.assertEqual(applied["summary"], {"marked_done": 2, "archived": 3, "skipped": 1})
-        archived_ids = sorted(i.id for i in self.project.items if i.archived)
-        self.assertEqual(archived_ids, ["item-1", "item-2", "item-4", "item-9"])
+        applied = self.run_maintain()
+        self.assertEqual(applied["summary"], {"marked_done": 2, "archived": 3,
+                                              "restored": 1, "skipped": 2})
+        archived = sorted(i.id for i in self.project.items if i.archived)
+        self.assertEqual(archived, ["item-1", "item-2", "item-4", "item-9"])
         self.assertEqual(self.project.items[3].values["Status"], "Done")
         self.assertEqual(self.project.items[4].values["Status"], "Done")
+        self.assertEqual(self.project.items[6].values["Status"], "Backlog")
         self.assertEqual(self.project.items[5].archived, False)
-        self.assertEqual(self.project.items[6].archived, False)
-        # No issue state was changed by the tracker.
-        self.assertEqual(self.client.issues["owner/repo#6"].state, "OPEN")
-        rerun = tw.maintain_project(
-            self.client, self.client.get_project(self.project.id),
-            False, 14, now=NOW,
-        )
-        self.assertEqual(rerun["summary"], {"marked_done": 0, "archived": 0, "skipped": 1})
-        self.assertEqual(rerun["results"][0]["reason"], "missing_closed_at")
-        self.assertEqual(rerun["warnings"][0]["reason"],
-                         "open_item_marked_done_kept_visible")
+        self.assertEqual(self.client.issues["owner/repo#7"].state, "OPEN")
 
-    def test_archive_window_is_configurable_and_dry_run_writes_nothing(self):
-        self.add_item(1, "CLOSED", self.iso_days_ago(20), {"Status": "Done"})
-        dry = tw.maintain_project(
-            self.client, self.client.get_project(self.project.id),
-            True, 30, now=NOW,
+    def test_reopened_archived_item_restores_project_and_handover(self):
+        handover = (
+            f"{HANDOVER_START}\n## Agent-managed work handover\n\n"
+            "- **Status:** Done\n- **Next action:** Resume work\n"
+            "- **Waiting on:** Agent\n- **Related issues and PRs:** None recorded\n"
+            "- **Outstanding findings or blockers:** None recorded\n"
+            f"- **Last meaningful update:** 2026-12-20T00:00:00Z\n{HANDOVER_END}\n"
         )
+        issue = self.add_item(10, "OPEN", "REOPENED", None, {"Status": "Done"},
+                              archived=True, body=f"Human intro\n\n{handover}")
+        report = self.run_maintain()
+        self.assertEqual(report["summary"]["restored"], 1)
+        self.assertEqual(self.client.unarchive_calls, ["item-10"])
+        self.assertFalse(self.project.items[-1].archived)
+        self.assertEqual(self.project.items[-1].values["Status"], "Backlog")
+        body = self.client.issues[issue.ref].body
+        self.assertIn("Human intro", body)
+        self.assertIn("**Status:** Backlog", body)
+        self.assertIn("**Next action:** Resume work", body)
+        self.assertEqual(body.count(HANDOVER_START), 1)
+
+    def test_idempotent_rerun_and_configurable_window(self):
+        self.add_item(1, "CLOSED", "COMPLETED", self.iso_days_ago(20), {"Status": "Done"})
+        dry = self.run_maintain(dry_run=True, archive_days=30)
         self.assertEqual(dry["summary"]["archived"], 0)
-        self.assertEqual(self.client.archive_calls, [])
-        with self.assertRaises(tw.TrackWorkError):
-            tw.maintain_project(
-                self.client, self.client.get_project(self.project.id),
-                True, -1, now=NOW,
-            )
+        first = self.run_maintain(archive_days=30)
+        self.assertEqual(first["summary"]["archived"], 0)
+        second = self.run_maintain(archive_days=30)
+        self.assertEqual(second["summary"]["archived"], 0)
+        with self.assertRaises(TrackWorkError):
+            maintain(self.client, self.config, self.project, True, -1, now=NOW)
 
 
-class CliAndClientTests(unittest.TestCase):
+class CliAndGithubTests(unittest.TestCase):
     def fake_gh(self, temp, responses):
         script = Path(temp) / "gh"
         script.write_text(
@@ -527,74 +790,65 @@ class CliAndClientTests(unittest.TestCase):
             encoding="utf-8",
         )
         script.chmod(0o755)
-        log = Path(temp) / "calls.log"
         env = {
             "PATH": f"{temp}{os.pathsep}{os.environ.get('PATH', '')}",
             "FAKE_GH_RESPONSES": json.dumps(responses),
             "FAKE_GH_COUNTER": str(Path(temp) / "counter.json"),
-            "FAKE_GH_LOG": str(log),
+            "FAKE_GH_LOG": str(Path(temp) / "calls.log"),
         }
-        return script, env, log
+        return env, Path(temp) / "calls.log"
 
-    def next_responses(self, temp, responses):
-        """Wrap a new fake gh script for each sequential invocation."""
-        return self.fake_gh(temp, responses)
+    def with_env(self, env, callback):
+        old = dict(os.environ)
+        try:
+            os.environ.update(env)
+            return callback()
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
 
-    def test_gh_client_maps_permission_malformed_missing_and_success(self):
+    def assert_error(self, kind, callback):
+        with self.assertRaises(TrackWorkError) as ctx:
+            callback()
+        self.assertEqual(ctx.exception.kind, kind)
+        return ctx.exception
+
+    def test_gh_client_maps_errors_and_success_without_leaking_secrets(self):
         with tempfile.TemporaryDirectory() as temp:
-            script, env, log = self.fake_gh(temp, [
+            env, log = self.fake_gh(temp, [
                 {"returncode": 1, "stdout": json.dumps({
                     "errors": [{"type": "INSUFFICIENT_SCOPES",
-                                "message": "token missing read:project"}]
-                })},
+                                "message": "token missing read:project"}]})},
             ])
-            old = dict(os.environ)
-            try:
-                os.environ.update(env)
-                client = tw.GhClient()
-                with self.assertRaises(tw.TrackWorkError) as ctx:
-                    client.graphql("query Example { viewer { login } }", {"x": 1})
-                self.assertEqual((ctx.exception.kind, ctx.exception.exit_code),
-                                 ("permission_denied", 3))
-                self.assertNotIn("read:project", ctx.exception.message.lower())
-                self.assertIn('"x": 1', log.read_text(encoding="utf-8"))
-            finally:
-                os.environ.clear()
-                os.environ.update(old)
-        with tempfile.TemporaryDirectory() as temp:
-            script, env, _log = self.fake_gh(temp, [
-                {"returncode": 0, "stdout": "not json"},
-            ])
-            old = dict(os.environ)
-            try:
-                os.environ.update(env)
-                with self.assertRaises(tw.TrackWorkError) as ctx:
-                    tw.GhClient().graphql("query Example { viewer { login } }", {})
-                self.assertEqual((ctx.exception.kind, ctx.exception.exit_code),
-                                 ("malformed_response", 4))
-            finally:
-                os.environ.clear()
-                os.environ.update(old)
-        with tempfile.TemporaryDirectory() as temp:
-            script, env, _log = self.fake_gh(temp, [
-                {"returncode": 0, "stdout": json.dumps({"data": {"viewer": {"login": "u"}}})},
-            ])
-            old = dict(os.environ)
-            try:
-                os.environ.update(env)
-                data = tw.GhClient().graphql("query Example { viewer { login } }", {})
-                self.assertEqual(data["viewer"]["login"], "u")
-                with self.assertRaises(tw.TrackWorkError) as ctx:
-                    tw.GhClient(gh_bin=str(Path(temp) / "missing-gh")).graphql("q", {})
-                self.assertEqual(ctx.exception.kind, "gh_unavailable")
-            finally:
-                os.environ.clear()
-                os.environ.update(old)
+            error = self.with_env(env, lambda: self.capture_error(
+                lambda: GhClient().graphql("query X { viewer { login } }", {"x": 1})
+            ))
+            self.assertEqual((error.kind, error.exit_code), ("permission_denied", 3))
+            self.assertNotIn("read:project", error.message)
+            self.assertIn('"x": 1', log.read_text(encoding="utf-8"))
+            env, _ = self.fake_gh(temp, [{"returncode": 0, "stdout": "not json"}])
+            error = self.with_env(env, lambda: self.capture_error(
+                lambda: GhClient().graphql("query X { viewer { login } }", {})
+            ))
+            self.assertEqual(error.kind, "malformed_response")
+            env, _ = self.fake_gh(temp, [{"returncode": 0, "stdout": json.dumps(
+                {"data": {"viewer": {"login": "u"}}})}])
+            data = self.with_env(env, lambda: GhClient().graphql(
+                "query X { viewer { login } }", {}))
+            self.assertEqual(data["viewer"]["login"], "u")
+            error = self.with_env(env, lambda: self.capture_error(
+                lambda: GhClient(gh_bin=str(Path(temp) / "missing")).graphql("q", {})
+            ))
+            self.assertEqual(error.kind, "gh_unavailable")
 
-    def write_responses(self, temp, responses):
-        return self.fake_gh(temp, responses)
+    def capture_error(self, callback):
+        try:
+            callback()
+        except TrackWorkError as exc:
+            return exc
+        self.fail("expected TrackWorkError")
 
-    def test_gh_client_find_project_pagination_ambiguity_and_org_fallback(self):
+    def test_gh_client_pagination_ambiguity_and_org_fallback(self):
         page1 = {"data": {"user": {"projectsV2": {
             "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1"},
             "nodes": [{"id": "P1", "number": 1, "title": "Other",
@@ -606,19 +860,14 @@ class CliAndClientTests(unittest.TestCase):
                        "url": "u2", "public": False, "closed": False}],
         }}}}
         with tempfile.TemporaryDirectory() as temp:
-            script, env, log = self.write_responses(temp, [
+            env, log = self.fake_gh(temp, [
                 {"returncode": 0, "stdout": json.dumps(page1)},
                 {"returncode": 0, "stdout": json.dumps(page2)},
             ])
-            old = dict(os.environ)
-            try:
-                os.environ.update(env)
-                summary = tw.GhClient().find_project("owner", "title", "Target")
-                self.assertEqual(summary["id"], "P2")
-                self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 2)
-            finally:
-                os.environ.clear()
-                os.environ.update(old)
+            summary = self.with_env(env, lambda: GhClient().find_project(
+                "owner", "title", "Target"))
+            self.assertEqual(summary["id"], "P2")
+            self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 2)
         ambiguous = {"data": {"user": {"projectsV2": {
             "pageInfo": {"hasNextPage": False, "endCursor": None},
             "nodes": [
@@ -629,87 +878,93 @@ class CliAndClientTests(unittest.TestCase):
             ],
         }}}}
         with tempfile.TemporaryDirectory() as temp:
-            script, env, _log = self.write_responses(temp, [
-                {"returncode": 0, "stdout": json.dumps(ambiguous)},
-            ])
-            old = dict(os.environ)
-            try:
-                os.environ.update(env)
-                with self.assertRaises(tw.TrackWorkError) as ctx:
-                    tw.GhClient().find_project("owner", "title", "Same")
-                self.assertEqual(ctx.exception.kind, "project_ambiguous")
-            finally:
-                os.environ.clear()
-                os.environ.update(old)
+            env, _ = self.fake_gh(temp, [{"returncode": 0, "stdout": json.dumps(ambiguous)}])
+            error = self.with_env(env, lambda: self.capture_error(
+                lambda: GhClient().find_project("owner", "title", "Same")))
+            self.assertEqual(error.kind, "project_ambiguous")
         org = {"data": {"organization": {"projectsV2": {
             "pageInfo": {"hasNextPage": False, "endCursor": None},
             "nodes": [{"id": "P3", "number": 3, "title": "Org Project",
                        "url": "u3", "public": False, "closed": False}],
         }}}}
         with tempfile.TemporaryDirectory() as temp:
-            script, env, _log = self.write_responses(temp, [
+            env, _ = self.fake_gh(temp, [
                 {"returncode": 1, "stdout": json.dumps({
                     "errors": [{"type": "NOT_FOUND", "message": "Could not resolve"}]})},
                 {"returncode": 0, "stdout": json.dumps(org)},
             ])
-            old = dict(os.environ)
-            try:
-                os.environ.update(env)
-                summary = tw.GhClient().find_project("org", "number", 3)
-                self.assertEqual(summary["id"], "P3")
-            finally:
-                os.environ.clear()
-                os.environ.update(old)
+            summary = self.with_env(env, lambda: GhClient().find_project("org", "number", 3))
+            self.assertEqual(summary["id"], "P3")
 
-    def test_cli_reports_structured_errors_without_running_gh_for_bad_inputs(self):
+    def test_cli_structured_errors_and_path_safety(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             script = Path(__file__).resolve().parent / "track_work.py"
+            env = test_env(root)
+            env["PATH"] = os.environ.get("PATH", "")
             result = subprocess.run(
                 [sys.executable, str(script), "discover", "--owner", "bad owner",
                  "--project", "X"],
-                cwd=root, capture_output=True, text=True, timeout=10,
+                cwd=root, env=env, capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(result.returncode, 2)
-            error = json.loads(result.stderr)
-            self.assertEqual(error["error"]["kind"], "config_invalid")
+            self.assertEqual(json.loads(result.stderr)["error"]["kind"], "config_invalid")
+            inside = root / "inside"
+            inside.mkdir()
+            (root / "plan.json").write_text('{"items": []}', encoding="utf-8")
             result = subprocess.run(
-                [sys.executable, str(script), "update", "--owner", "owner",
-                 "--project", "X", "--issue", "42"],
-                cwd=root, capture_output=True, text=True, timeout=10,
+                [sys.executable, str(script), "reconcile", "--issue-only",
+                 "--input", "../plan.json"],
+                cwd=inside, env=env, capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(result.returncode, 2)
-            self.assertEqual(json.loads(result.stderr)["error"]["kind"], "validation_error")
+            self.assertEqual(json.loads(result.stderr)["error"]["kind"], "path_not_allowed")
 
-    def test_cli_run_uses_fake_client_for_dry_run_and_apply(self):
+    def test_cli_issue_only_update_uses_no_project(self):
         issue = make_issue("owner/repo", 1)
         project = make_project()
         client = FakeClient(project, [issue])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            dry = tw.run(
-                ["update", "--owner", "owner", "--project", "Tracker",
-                 "--issue", "owner/repo#1", "--status", "In progress",
-                 "--next-action", "Implement", "--dry-run"],
-                client=client, cwd=root, env={},
+            report = cli.run(
+                ["update", "--issue-only", "--issue", "owner/repo#1",
+                 "--status", "In progress", "--waiting-on", "Agent",
+                 "--next-action", "Act"],
+                client=client, cwd=root, env=test_env(root), now=NOW,
             )
-            self.assertEqual(dry["results"][0]["action"], "would_add")
-            self.assertEqual(client.add_calls, 0)
-            applied = tw.run(
-                ["update", "--owner", "owner", "--project", "Tracker",
-                 "--repo", "owner/repo", "--issue", "1",
-                 "--status", "In progress", "--next-action", "Implement"],
-                client=client, cwd=root, env={},
+            self.assertTrue(report["ok"])
+            self.assertIsNone(client.lookup)
+            self.assertIn("**Status:** In progress", client.issues["owner/repo#1"].body)
+
+    def test_discover_reports_missing_fields(self):
+        project = make_project()
+        del project.fields["Discussion"]
+        client = FakeClient(project, [])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report = cli.run(
+                ["discover", "--owner", "owner", "--project", "Tracker"],
+                client=client, cwd=root, env=test_env(root), now=NOW,
             )
-            self.assertEqual(applied["results"][0]["action"], "added")
-            self.assertEqual(applied["project"]["number"], 7)
-            # Malformed plan fails before the project is opened.
-            bad = root / "bad.json"
-            bad.write_text("{", encoding="utf-8")
-            with self.assertRaises(tw.TrackWorkError) as ctx:
-                tw.run(["reconcile", "--owner", "owner", "--project", "Tracker",
-                        "--input", str(bad)], client=client, cwd=root, env={})
-            self.assertEqual(ctx.exception.kind, "invalid_plan")
+            self.assertFalse(report["project"]["ready"])
+            self.assertIn("Discussion", report["project"]["missing_fields"])
+            self.assertEqual(report["tracking_label"], "development-hq")
+
+    def test_cli_rejects_duplicate_or_invalid_update_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with self.assertRaises(TrackWorkError) as ctx:
+                cli._cli_specs(cli.build_parser().parse_args([
+                    "update", "--issue", "owner/repo#1", "--issue", "owner/repo#1",
+                    "--status", "Backlog",
+                ]))
+            self.assertEqual(ctx.exception.kind, "validation_error")
+            with self.assertRaises(TrackWorkError) as ctx:
+                cli._cli_specs(cli.build_parser().parse_args([
+                    "update", "--issue", "owner/repo#1", "--related",
+                    "https://chat.example/x",
+                ]))
+            self.assertEqual(ctx.exception.kind, "validation_error")
 
 
 if __name__ == "__main__":

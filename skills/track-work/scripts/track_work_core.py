@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+"""Validation, configuration and issue-handover helpers for track-work."""
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
+
+DEFAULT_ARCHIVE_DAYS = 14
+DEFAULT_TRACKING_LABEL = "development-hq"
+MAX_CONFIG_BYTES = 1024 * 1024
+MAX_PLAN_BYTES = 5 * 1024 * 1024
+MAX_ISSUE_BODY = 65536
+HANDOVER_START = "<!-- track-work:handover:start -->"
+HANDOVER_END = "<!-- track-work:handover:end -->"
+HANDOVER_HEADING = "## Agent-managed work handover"
+FULL_REF_REPO_ERROR = "Do not combine repo with a full issue reference"
+REQUIRED_FIELDS = {
+    "Status": "SINGLE_SELECT",
+    "Priority": "SINGLE_SELECT",
+    "Next action": "TEXT",
+    "Waiting on": "SINGLE_SELECT",
+    "Discussion": "TEXT",
+}
+SELECTOR_KEYS = ("project", "project_url", "project_number")
+ISSUE_URL = re.compile(
+    r"^https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/issues/([1-9]\d*)/?$"
+)
+SHORT_REF = re.compile(r"^([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)#([1-9]\d*)$")
+PROJECT_URL = re.compile(
+    r"^https://github\.com/(?:users|orgs)/([A-Za-z0-9-]+)/projects/([1-9]\d*)/?$"
+)
+OWNER = re.compile(r"^@me$|^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
+REPO = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$")
+LABEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,49}$")
+RELATED_SHORT = re.compile(r"^(?:#|[A-Za-z0-9-]+/[A-Za-z0-9_.-]+#)[1-9]\d*$")
+RELATED_URL = re.compile(
+    r"^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[1-9]\d*$"
+)
+URL_IN_TEXT = re.compile(r"https?://[^\s<>\"']+")
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+HANDOVER_LINE = re.compile(r"^- \*\*(.+?):\*\* ?(.*)$")
+SENSITIVE_PATTERNS = (
+    re.compile(r"(?i)\bgh[pousr]_[A-Za-z0-9_]{10,}"),
+    re.compile(r"(?i)\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)\b(?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*\S+"),
+    re.compile(r"(?i)\bauthorization:\s*bearer\s+\S+"),
+    re.compile(r"https?://[^/\s:@]+:[^/\s@]+@"),
+    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+)
+VALID_STATUS_NAMES = {
+    "Backlog", "In progress", "Review", "Action required", "Blocked", "Done",
+}
+ALLOWED_PLAN_KEYS = {
+    "issue", "repo", "number", "status", "priority", "waiting_on",
+    "next_action", "discussion", "related", "blockers",
+}
+
+
+class TrackWorkError(Exception):
+    """Structured, credential-safe failure with a stable exit code."""
+
+    def __init__(self, kind: str, message: str, exit_code: int = 2):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+        self.exit_code = exit_code
+
+
+@dataclass
+class Config:
+    owner: Optional[str]
+    selector_type: Optional[str]
+    selector: Any
+    tracking_label: str
+    sources: List[str] = field(default_factory=list)
+    issue_only: bool = False
+
+
+@dataclass
+class IssueRef:
+    repo: str
+    number: int
+
+    @property
+    def key(self) -> str:
+        return f"{self.repo}#{self.number}"
+
+
+@dataclass
+class FieldOption:
+    id: str
+    name: str
+
+
+@dataclass
+class ProjectField:
+    id: str
+    name: str
+    data_type: str
+    options: List[FieldOption] = field(default_factory=list)
+
+    def option(self, name: str) -> Optional[FieldOption]:
+        return next((item for item in self.options if item.name == name), None)
+
+
+@dataclass
+class IssueInfo:
+    id: str
+    ref: str
+    number: int
+    title: str
+    url: str
+    state: str
+    state_reason: Optional[str]
+    closed_at: Optional[str]
+    repo: str
+    repo_id: str
+    repo_private: bool
+    body: str
+    labels: List[str]
+
+    @property
+    def closed(self) -> bool:
+        return self.state.upper() == "CLOSED"
+
+    @property
+    def not_planned(self) -> bool:
+        reason = (self.state_reason or "").upper()
+        return self.closed and reason == "NOT_PLANNED"
+
+
+@dataclass
+class ProjectItem:
+    id: str
+    content_type: str
+    content_id: Optional[str]
+    issue_url: Optional[str]
+    repo: Optional[str]
+    state: Optional[str]
+    state_reason: Optional[str]
+    closed_at: Optional[str]
+    archived: bool
+    values: Dict[str, Optional[str]] = field(default_factory=dict)
+
+
+@dataclass
+class Project:
+    id: str
+    number: int
+    title: str
+    url: str
+    public: bool
+    viewer_can_update: bool
+    fields: Dict[str, ProjectField]
+    items: List[ProjectItem]
+    views: List[Dict[str, Any]] = field(default_factory=list)
+    workflows: List[Dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class ItemSpec:
+    issue: IssueRef
+    fields: Dict[str, str]
+    related: Optional[List[str]] = None
+    blockers: Optional[str] = None
+
+
+@dataclass
+class Handover:
+    status: Optional[str]
+    next_action: Optional[str]
+    waiting_on: Optional[str]
+    related: Optional[str]
+    blockers: Optional[str]
+    last_update: Optional[str]
+    raw_block: str
+
+
+def safe_text(text: str, limit: int = 300) -> str:
+    clean = CONTROL.sub(" ", str(text or "")).strip()
+    clean = re.sub(r"\s+", " ", clean)
+    return clean[:limit]
+
+
+def one_line(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def error_entry(issue: str, stage: str, exc: TrackWorkError) -> Dict[str, str]:
+    return {
+        "issue": issue, "stage": stage, "kind": exc.kind,
+        "message": safe_text(exc.message),
+    }
+
+
+def _git_root(cwd: Path) -> Optional[Path]:
+    for directory in [cwd, *cwd.parents]:
+        if (directory / ".git").exists():
+            return directory.resolve()
+    return None
+
+
+def trusted_roots(cwd: Path, env: Dict[str, str]) -> List[Path]:
+    home = Path(env.get("HOME") or str(Path.home()))
+    config_dir = Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "track-work"
+    roots = [cwd.resolve(), config_dir.resolve()]
+    git_root = _git_root(cwd)
+    if git_root is not None:
+        roots.append(git_root)
+    return roots
+
+
+def _within(path: Path, roots: List[Path]) -> bool:
+    return any(path == root or root in path.parents for root in roots)
+
+
+def _check_file(raw: str, roots: List[Path], max_bytes: int, cwd: Optional[Path] = None) -> Path:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise TrackWorkError("config_invalid", "File path must be a non-empty trusted path", 2)
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute() and cwd is not None:
+        candidate = cwd / candidate
+    if candidate.is_symlink():
+        raise TrackWorkError("path_not_allowed", "Symlink paths are not allowed", 2)
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        raise TrackWorkError("config_invalid", f"Unable to read file: {candidate}", 2) from None
+    if not _within(resolved, roots):
+        raise TrackWorkError(
+            "path_not_allowed", "Path must be inside the working tree or config directory", 2
+        )
+    if not resolved.is_file():
+        raise TrackWorkError("config_invalid", f"File is not a regular file: {resolved}", 2)
+    if resolved.stat().st_size > max_bytes:
+        raise TrackWorkError("config_invalid", "File exceeds size limit", 2)
+    return resolved
+
+
+def read_json_file(raw: str, roots: List[Path], max_bytes: int, kind: str,
+                   cwd: Optional[Path] = None) -> Any:
+    path = _check_file(raw, roots, max_bytes, cwd)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        raise TrackWorkError(kind, "Unable to read JSON file", 2) from None
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise TrackWorkError(kind, "Malformed JSON input", 2) from None
+
+
+def _validate_label_name(name: Any) -> str:
+    if not isinstance(name, str) or not LABEL_NAME.fullmatch(name):
+        raise TrackWorkError("config_invalid", "Invalid tracking label name", 2)
+    return name
+
+
+def _validate_layer(data: Any, source: str) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        raise TrackWorkError("config_invalid", f"Config must be a JSON object: {source}", 2)
+    allowed = {"owner", "project", "project_number", "project_url", "tracking_label"}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise TrackWorkError(
+            "config_invalid", f"Unknown config key(s): {', '.join(unknown)}", 2
+        )
+    selectors = [key for key in SELECTOR_KEYS if key in data]
+    if len(selectors) > 1:
+        raise TrackWorkError("config_invalid", "Config must define at most one project selector", 2)
+    for key, value in data.items():
+        if key == "project_number":
+            _validate_project_number(value)
+        elif key == "tracking_label":
+            _validate_label_name(value)
+        elif not isinstance(value, str) or not value.strip():
+            raise TrackWorkError("config_invalid", f"{key} must be a non-empty string", 2)
+    return data
+
+
+def _validate_project_number(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise TrackWorkError("config_invalid", "project_number must be a positive integer", 2)
+    return value
+
+
+def _merge_layer(merged: Dict[str, Any], data: Dict[str, Any], source: str,
+                 sources: List[str]) -> None:
+    if any(key in data for key in SELECTOR_KEYS):
+        for key in SELECTOR_KEYS:
+            merged.pop(key, None)
+    merged.update(data)
+    sources.append(source)
+
+
+def _repo_config_path(cwd: Path, roots: List[Path]) -> Optional[str]:
+    git_root = _git_root(cwd)
+    endpoint = git_root if git_root is not None else cwd.resolve()
+    current = cwd.resolve()
+    while True:
+        candidate = current / ".github" / "track-work.json"
+        if candidate.exists():
+            resolved = _check_file(str(candidate), roots, MAX_CONFIG_BYTES)
+            return str(resolved)
+        if current == endpoint or current.parent == current:
+            return None
+        current = current.parent
+
+
+def _load_files(args: Dict[str, Any], cwd: Path, env: Dict[str, str],
+                roots: List[Path]) -> Tuple[Dict[str, Any], List[str]]:
+    merged: Dict[str, Any] = {}
+    sources: List[str] = []
+    explicit = args.get("config")
+    if explicit:
+        data = read_json_file(explicit, roots, MAX_CONFIG_BYTES, "config_invalid", cwd)
+        _merge_layer(merged, _validate_layer(data, str(explicit)), str(explicit), sources)
+        return merged, sources
+    home = Path(env.get("HOME") or str(Path.home()))
+    config_dir = Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "track-work"
+    global_path = config_dir / "config.json"
+    if global_path.exists():
+        resolved = _check_file(str(global_path), roots, MAX_CONFIG_BYTES, cwd)
+        data = read_json_file(str(resolved), roots, MAX_CONFIG_BYTES, "config_invalid", cwd)
+        _merge_layer(merged, _validate_layer(data, str(resolved)), str(resolved), sources)
+    repo_path = _repo_config_path(cwd, roots)
+    if repo_path is not None:
+        data = read_json_file(repo_path, roots, MAX_CONFIG_BYTES, "config_invalid", cwd)
+        _merge_layer(merged, _validate_layer(data, repo_path), repo_path, sources)
+    return merged, sources
+
+
+def _env_layer(env: Dict[str, str]) -> Dict[str, Any]:
+    layer: Dict[str, Any] = {}
+    names = {
+        "owner": "TRACK_WORK_OWNER", "project": "TRACK_WORK_PROJECT",
+        "project_url": "TRACK_WORK_PROJECT_URL",
+        "tracking_label": "TRACK_WORK_TRACKING_LABEL",
+    }
+    for key, name in names.items():
+        if name in env:
+            layer[key] = env[name]
+    if "TRACK_WORK_PROJECT_NUMBER" in env:
+        try:
+            number = int(env["TRACK_WORK_PROJECT_NUMBER"])
+        except ValueError:
+            raise TrackWorkError("config_invalid", "TRACK_WORK_PROJECT_NUMBER must be an integer", 2) from None
+        layer["project_number"] = _validate_project_number(number)
+    return layer
+
+
+def _cli_layer(args: Dict[str, Any]) -> Dict[str, Any]:
+    layer: Dict[str, Any] = {}
+    for key in ("owner", "project", "project_number", "project_url", "tracking_label"):
+        if args.get(key) is not None:
+            layer[key] = args[key]
+    return layer
+
+
+def _resolve_selector(merged: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], Any]:
+    selectors = [key for key in SELECTOR_KEYS if key in merged]
+    if len(selectors) != 1:
+        raise TrackWorkError(
+            "config_invalid", "Configure exactly one of project, project_number or project_url", 2
+        )
+    selector_key = selectors[0]
+    owner = merged.get("owner")
+    if owner is not None and (not isinstance(owner, str) or not OWNER.fullmatch(owner)):
+        raise TrackWorkError("config_invalid", "Invalid owner login", 2)
+    if selector_key == "project_url":
+        return _resolve_project_url(merged["project_url"], owner)
+    if not owner:
+        raise TrackWorkError("owner_required", "Configure an owner for the project", 2)
+    if selector_key == "project_number":
+        return owner, "number", _validate_project_number(merged["project_number"])
+    title = merged["project"]
+    if not isinstance(title, str) or not title.strip():
+        raise TrackWorkError("config_invalid", "project must be a non-empty string", 2)
+    return owner, "title", title
+
+
+def _resolve_project_url(url: Any, owner: Optional[str]) -> Tuple[str, str, int]:
+    match = PROJECT_URL.fullmatch(url) if isinstance(url, str) else None
+    if not match:
+        raise TrackWorkError(
+            "config_invalid",
+            "project_url must be https://github.com/users/<owner>/projects/<number>",
+            2,
+        )
+    parsed_owner, number = match.group(1), int(match.group(2))
+    if owner not in (None, "@me") and owner != parsed_owner:
+        raise TrackWorkError("config_invalid", "owner conflicts with project_url owner", 2)
+    return parsed_owner, "number", number
+
+
+def resolve_config(args: Dict[str, Any], cwd: Optional[Path] = None,
+                   env: Optional[Dict[str, str]] = None,
+                   require_project: bool = True) -> Config:
+    env = dict(os.environ if env is None else env)
+    cwd = Path.cwd() if cwd is None else Path(cwd)
+    roots = trusted_roots(cwd, env)
+    merged, sources = _load_files(args, cwd, env, roots)
+    env_layer = _env_layer(env)
+    env_names = {
+        "owner": "TRACK_WORK_OWNER", "project": "TRACK_WORK_PROJECT",
+        "project_url": "TRACK_WORK_PROJECT_URL",
+        "tracking_label": "TRACK_WORK_TRACKING_LABEL",
+        "project_number": "TRACK_WORK_PROJECT_NUMBER",
+    }
+    for key, value in env_layer.items():
+        _merge_layer(merged, {key: value}, f"env:{env_names[key]}", sources)
+    cli_layer = _cli_layer(args)
+    for key, value in cli_layer.items():
+        _merge_layer(merged, {key: value}, f"cli:{key}", sources)
+    label = _validate_label_name(merged.get("tracking_label", DEFAULT_TRACKING_LABEL))
+    if not require_project:
+        return Config(None, None, None, label, sources, True)
+    owner, selector_type, selector = _resolve_selector(merged)
+    return Config(owner, selector_type, selector, label, sources, False)
+
+
+def parse_ref(value: Any, repo: Optional[str] = None) -> IssueRef:
+    if not isinstance(value, str) or not value.strip():
+        raise TrackWorkError("validation_error", "Issue reference must be a non-empty string", 2)
+    value = value.strip()
+    if value.isdigit():
+        return _parse_numeric_ref(value, repo)
+    if "#" in value:
+        return _parse_short_ref(value, repo)
+    return _parse_url_ref(value, repo)
+
+
+def _parse_numeric_ref(value: str, repo: Optional[str]) -> IssueRef:
+    if repo is None:
+        raise TrackWorkError("validation_error", "Numeric issue reference requires a repo", 2)
+    if not REPO.fullmatch(repo):
+        raise TrackWorkError("validation_error", "Invalid repository (expected owner/repo)", 2)
+    number = int(value)
+    if number < 1:
+        raise TrackWorkError("validation_error", "Issue number must be positive", 2)
+    return IssueRef(repo, number)
+
+
+def _ensure_no_repo_override(repo: Optional[str]) -> None:
+    if repo is not None:
+        raise TrackWorkError("validation_error", FULL_REF_REPO_ERROR, 2)
+
+
+def _parse_short_ref(value: str, repo: Optional[str]) -> IssueRef:
+    match = SHORT_REF.fullmatch(value)
+    if not match:
+        raise TrackWorkError("validation_error", "Invalid issue reference", 2)
+    _ensure_no_repo_override(repo)
+    return IssueRef(f"{match.group(1)}/{match.group(2)}", int(match.group(3)))
+
+
+def _parse_url_ref(value: str, repo: Optional[str]) -> IssueRef:
+    match = ISSUE_URL.fullmatch(value)
+    if not match:
+        raise TrackWorkError(
+            "validation_error", "Issue reference must be owner/repo#number or an issue URL", 2
+        )
+    _ensure_no_repo_override(repo)
+    return IssueRef(f"{match.group(1)}/{match.group(2)}", int(match.group(3)))
+
+
+def validate_discussion(text: Any) -> str:
+    if not isinstance(text, str) or not text.strip():
+        raise TrackWorkError("validation_error", "Discussion must be non-empty text with a URL", 2)
+    urls = URL_IN_TEXT.findall(text)
+    if not urls:
+        raise TrackWorkError("validation_error", "Discussion must contain an http(s) URL", 2)
+    safe = False
+    for url in urls:
+        if _safe_discussion_url(url.rstrip(".,;:!?)]}")):
+            safe = True
+    if not safe:
+        raise TrackWorkError("validation_error", "Discussion must contain a valid http(s) URL", 2)
+    return text
+
+
+def _safe_discussion_url(candidate: str) -> bool:
+    try:
+        parts = urlsplit(candidate)
+        host = parts.hostname
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or not host:
+        return False
+    if parts.username or parts.password:
+        raise TrackWorkError(
+            "validation_error", "Discussion URL must not contain credentials", 2
+        )
+    return True
+
+
+def normalize_related(values: Any) -> List[str]:
+    if not isinstance(values, list):
+        raise TrackWorkError("validation_error", "related must be a list of issue/PR references", 2)
+    result: List[str] = []
+    for raw in values:
+        if not isinstance(raw, str) or not raw.strip():
+            raise TrackWorkError("validation_error", "Related reference must be a non-empty string", 2)
+        ref = raw.strip()
+        if not (RELATED_SHORT.fullmatch(ref) or RELATED_URL.fullmatch(ref)):
+            raise TrackWorkError(
+                "validation_error",
+                "Related items must be #N, owner/repo#N or GitHub issue/PR URLs",
+                2,
+            )
+        if ref not in result:
+            result.append(ref)
+    return result
+
+
+def validate_issue_publication(public: bool, fields: List[Tuple[str, str]]) -> None:
+    for name, raw in fields:
+        text = one_line(raw)
+        _check_credentials(name, text)
+        _check_links(name, text, public)
+
+
+def _check_credentials(name: str, text: str) -> None:
+    if any(pattern.search(text) for pattern in SENSITIVE_PATTERNS):
+        raise TrackWorkError(
+            "privacy_violation",
+            f"{name} appears to contain credentials or sensitive information",
+            2,
+        )
+
+
+def _check_links(name: str, text: str, public: bool) -> None:
+    for raw in URL_IN_TEXT.findall(text):
+        candidate = raw.rstrip(".,;:!?)]}")
+        if not _safe_discussion_url(candidate):
+            raise TrackWorkError("privacy_violation", f"{name} contains an invalid URL", 2)
+        if public and not RELATED_URL.fullmatch(candidate):
+            raise TrackWorkError(
+                "privacy_violation",
+                f"{name} contains a non-issue link that cannot be published to a public issue",
+                2,
+            )
+
+
+def _parse_plan_issue(raw: Dict[str, Any]) -> IssueRef:
+    if "issue" in raw:
+        if "number" in raw:
+            raise TrackWorkError("invalid_plan", "Use issue or repo+number, not both", 2)
+        issue = raw["issue"]
+        repo = raw.get("repo")
+        if isinstance(issue, bool) or not isinstance(issue, (str, int)):
+            raise TrackWorkError("invalid_plan", "issue must be a reference string or number", 2)
+        if isinstance(issue, int):
+            if not isinstance(repo, str):
+                raise TrackWorkError("invalid_plan", "Integer issue requires repo", 2)
+            return parse_ref(str(issue), repo)
+        return parse_ref(issue, repo)
+    if "number" in raw and "repo" in raw:
+        repo = raw["repo"]
+        number = raw["number"]
+        if not isinstance(repo, str) or isinstance(number, bool) or not isinstance(number, int):
+            raise TrackWorkError("invalid_plan", "repo+number must be a string and integer", 2)
+        return parse_ref(str(number), repo)
+    raise TrackWorkError("invalid_plan", "Plan item requires an issue reference", 2)
+
+
+def _validate_optional_text(raw: Any, key: str, allow_empty: bool = False) -> str:
+    if not isinstance(raw, str) or (not allow_empty and not raw.strip()):
+        raise TrackWorkError("invalid_plan", f"{key} must be a non-empty string", 2)
+    return raw
+
+
+def _parse_plan_fields(raw: Dict[str, Any]) -> Tuple[Dict[str, str], Optional[List[str]], Optional[str]]:
+    fields: Dict[str, str] = {}
+    for key in ("status", "priority", "waiting_on"):
+        if key in raw:
+            fields[key] = _validate_optional_text(raw[key], key)
+    if "next_action" in raw:
+        fields["next_action"] = _validate_optional_text(raw["next_action"], "next_action")
+    if "discussion" in raw:
+        fields["discussion"] = validate_discussion(_validate_optional_text(raw["discussion"], "discussion"))
+    related = None
+    if "related" in raw:
+        related = normalize_related(raw["related"])
+    blockers = None
+    if "blockers" in raw:
+        blockers = _validate_optional_text(raw["blockers"], "blockers", allow_empty=True)
+    return fields, related, blockers
+
+
+def _parse_plan_item(raw: Any) -> ItemSpec:
+    if not isinstance(raw, dict):
+        raise TrackWorkError("invalid_plan", "Each plan item must be an object", 2)
+    unknown = sorted(set(raw) - ALLOWED_PLAN_KEYS)
+    if unknown:
+        raise TrackWorkError("invalid_plan", f"Unknown plan item key(s): {', '.join(unknown)}", 2)
+    ref = _parse_plan_issue(raw)
+    fields, related, blockers = _parse_plan_fields(raw)
+    return ItemSpec(ref, fields, related, blockers)
+
+
+def validate_plan_data(data: Any) -> List[ItemSpec]:
+    if not isinstance(data, dict) or set(data) - {"items"} or not isinstance(data.get("items"), list):
+        raise TrackWorkError("invalid_plan", "Plan must be an object with an items array", 2)
+    specs = [_parse_plan_item(item) for item in data["items"]]
+    seen = set()
+    for spec in specs:
+        if spec.issue.key in seen:
+            raise TrackWorkError("invalid_plan", f"Duplicate issue in plan: {spec.issue.key}", 2)
+        seen.add(spec.issue.key)
+    return specs
+
+
+def load_plan_file(path: str, roots: List[Path], cwd: Optional[Path] = None) -> List[ItemSpec]:
+    if path == "-":
+        return _load_plan_stdin(sys.stdin.read())
+    data = read_json_file(path, roots, MAX_PLAN_BYTES, "invalid_plan", cwd)
+    return validate_plan_data(data)
+
+
+def _load_plan_stdin(raw: str) -> List[ItemSpec]:
+    if len(raw.encode("utf-8")) > MAX_PLAN_BYTES:
+        raise TrackWorkError("invalid_plan", "Plan input exceeds size limit", 2)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise TrackWorkError("invalid_plan", "Malformed JSON plan", 2) from None
+    return validate_plan_data(data)
+
+
+def parse_handover(body: str) -> Optional[Handover]:
+    start_count = body.count(HANDOVER_START)
+    end_count = body.count(HANDOVER_END)
+    if start_count == 0 and end_count == 0:
+        return None
+    if start_count != 1 or end_count != 1:
+        raise TrackWorkError("handover_malformed", "Issue handover markers are malformed", 2)
+    start = body.find(HANDOVER_START)
+    end = body.find(HANDOVER_END)
+    if end < start:
+        raise TrackWorkError("handover_malformed", "Issue handover marker order is invalid", 2)
+    end_index = end + len(HANDOVER_END)
+    inner = body[start + len(HANDOVER_START):end]
+    fields = _handover_fields(inner)
+    return Handover(
+        status=fields.get("Status"),
+        next_action=fields.get("Next action"),
+        waiting_on=fields.get("Waiting on"),
+        related=fields.get("Related issues and PRs"),
+        blockers=fields.get("Outstanding findings or blockers"),
+        last_update=fields.get("Last meaningful update"),
+        raw_block=body[start:end_index],
+    )
+
+
+def _handover_fields(inner: str) -> Dict[str, str]:
+    fields: Dict[str, str] = {}
+    for line in inner.splitlines():
+        match = HANDOVER_LINE.match(line.strip())
+        if match:
+            fields[match.group(1)] = match.group(2).strip()
+    return fields
+
+
+def render_handover(status: str, next_action: str, waiting_on: str,
+                    related: str, blockers: str, last_update: str) -> str:
+    lines = [
+        HANDOVER_START,
+        HANDOVER_HEADING,
+        "",
+        f"- **Status:** {one_line(status) or 'Not recorded'}",
+        f"- **Next action:** {one_line(next_action) or 'Not recorded'}",
+        f"- **Waiting on:** {one_line(waiting_on) or 'Not recorded'}",
+        f"- **Related issues and PRs:** {one_line(related) or 'None recorded'}",
+        f"- **Outstanding findings or blockers:** {one_line(blockers) or 'None recorded'}",
+        f"- **Last meaningful update:** {one_line(last_update)}",
+        HANDOVER_END,
+    ]
+    return "\n".join(lines)
+
+
+def upsert_handover_body(body: str, block: str, existing: Optional[Handover]) -> str:
+    if existing is not None:
+        start = body.find(HANDOVER_START)
+        end = body.find(HANDOVER_END) + len(HANDOVER_END)
+        new_body = body[:start] + block + body[end:]
+    elif not body:
+        new_body = block + "\n"
+    else:
+        separator = _append_separator(body)
+        new_body = body + separator + block + "\n"
+    if len(new_body.encode("utf-8")) > MAX_ISSUE_BODY:
+        raise TrackWorkError("issue_body_too_large", "Issue body exceeds GitHub size limit", 2)
+    return new_body
+
+
+def _append_separator(body: str) -> str:
+    if body.endswith("\n\n"):
+        return ""
+    if body.endswith("\n"):
+        return "\n"
+    return "\n\n"
+
+
+def format_related(values: List[str]) -> str:
+    return ", ".join(values) if values else "None recorded"

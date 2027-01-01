@@ -10,15 +10,15 @@ filters. Do not attempt to simulate unsupported workflow mutations.
 
 Recommended owner-managed configuration where the plan supports it:
 
-- Keep `Item closed` enabled so closed issues become Done.
+- Keep `Item closed` enabled so closed-completed issues become Done.
 - Disable automatic issue closure and PR-merge-driven status changes that
   would mark or close incomplete issues. A merged PR is not proof that issue
   acceptance criteria are satisfied.
 - Configure auto-archive only for closed, completed items older than the
   desired window so incomplete work stays visible.
-- Review plan limits for built-in automation counts before enabling
-  repository auto-add workflows. Prefer explicit registration and maintenance
-  updates over broad auto-add rules that consume limited workflow slots.
+- Review built-in automation counts before enabling repository auto-add rules.
+  Prefer explicit registration and maintenance updates over broad auto-add
+  rules that consume limited workflow slots.
 
 ## Agent-driven maintenance
 
@@ -32,25 +32,33 @@ python3 <skill-dir>/scripts/track_work.py maintain --archive-days 14
 
 Maintenance behavior:
 
-- Closed issues whose Status is not Done are marked Done.
-- Closed issues marked Done (including those just marked Done) are archived
-  only when their close time is at least the archive window old.
-- Open issues are never archived. An open issue marked Done is reported as a
-  warning and remains visible for correction.
-- Issues are never closed, reopened, edited or otherwise mutated. The script
-  only changes project fields and archives project items.
+- Closed-completed issues whose Status is not Done are marked Done.
+- Closed-completed issues marked Done (including those just marked Done) are
+  archived only when their close time is at least the archive window old.
+- Closed-not-planned issues are reported as skipped, are not marked Done and
+  are not archived.
+- Open issues are never archived. Open issues (including reopened items found
+  archived or marked Done) are restored to active Backlog tracking; an
+  existing Done handover section is updated in place.
+- Issues are never closed, reopened, edited outside the managed handover
+  section or otherwise mutated. The script changes project fields/archive
+  state and the marked issue handover section.
 - Re-running maintenance is idempotent; a second run performs no duplicate
-  field updates or archive calls.
+  field updates, archive calls or unnecessary issue writes.
 
 ## Operating guidance
 
 - Dry-run first when access, configuration or upcoming changes are uncertain.
+- Keep project fields and issue handover metadata consistent through the same
+  reconciliation implementation so ChatGPT and GitHub issue searches see the
+  same status, next action, waiting party and blockers as the project.
 - Do not introduce scheduled workflows or extra runner jobs solely for
   tracker maintenance when agent-driven runs or native project automation can
   cover the need.
-- Native automation and this skill should agree on the same invariant:
-  completed means the issue is closed and Done; incomplete work remains
-  visible.
+- Report partial synchronization failures explicitly, including per-item
+  errors. Retry safely; idempotent updates converge without duplicates.
 - If GitHub CLI access is missing or write permission is denied, report the
-  blocked updates and required authorization. Reconcile later after access is
-  restored; do not silently mark operations successful.
+  blocked updates and required authorization. Use explicit `--issue-only`
+  authorization when project access is unavailable but issue updates are
+  permitted. Reconcile later after access is restored; do not silently mark
+  operations successful.

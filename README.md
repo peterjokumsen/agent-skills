@@ -144,7 +144,7 @@ The `sonar-scan` skill and `/sonar` command orchestrate an optional repository-o
 
 ## Work tracking (optional)
 
-`track-work` keeps issue work visible in a configured GitHub Project across repositories. It discovers the project from explicit flags/environment, repository `.github/track-work.json`, or user config at `$XDG_CONFIG_HOME/track-work/config.json` (fallback `~/.config/track-work/config.json`). The project must define `Status`, `Priority`, `Next action`, `Waiting on` and `Discussion` fields and options; the skill validates against discovered options rather than creating project configuration.
+`track-work` keeps issue work visible in a configured GitHub Project and in GitHub Issues across repositories. It discovers the project from explicit flags/environment, repository `.github/track-work.json`, or user config at `$XDG_CONFIG_HOME/track-work/config.json` (fallback `~/.config/track-work/config.json`). The project must define `Status`, `Priority`, `Next action`, `Waiting on` and `Discussion` fields and options; the skill validates against discovered options rather than creating project configuration.
 
 ```sh
 python3 skills/track-work/scripts/track_work.py discover
@@ -153,7 +153,9 @@ python3 skills/track-work/scripts/track_work.py reconcile --input plan.json --dr
 python3 skills/track-work/scripts/track_work.py maintain --dry-run
 ```
 
-Updates are idempotent, preserve unspecified fields and existing items, support multiple repositories and never close issues. `maintain` marks closed issues Done and archives only closed Done items after the archive window, keeping incomplete work visible. Built-in project workflow settings are UI-managed where APIs do not support them; use agent-driven maintenance when native automation is insufficient. See `skills/track-work/references/configuration.md` and `skills/track-work/references/automation.md`.
+Each tracked issue receives a configurable tracking label (default `development-hq`) and one clearly marked, agent-managed handover section with Status, Next action, Waiting on, Related issues and PRs, Outstanding findings or blockers, and Last meaningful update. Existing human-authored issue content is preserved and unchanged runs perform no writes. Issue metadata and project fields are reconciled together; `--issue-only` authorizes issue updates when project access is unavailable, and partial failures are reported explicitly with safe retries. Public issues reject credentials, private conversation links and sensitive data in handover fields.
+
+Updates are idempotent, preserve unspecified fields and existing items, support multiple repositories and never close issues. `maintain` marks closed-completed issues Done, archives only closed completed Done items after the archive window, distinguishes not-planned closures and restores reopened/open archived items to active tracking. Built-in project workflow settings are UI-managed where APIs do not support them; use agent-driven maintenance when native automation is insufficient. See `skills/track-work/references/configuration.md`, `skills/track-work/references/issue-handover.md` and `skills/track-work/references/automation.md`.
 
 ## Usage
 

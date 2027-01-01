@@ -137,19 +137,28 @@ class SkillRoutingTests(unittest.TestCase):
         skill = SKILLS / "track-work"
         for relative in (
             "SKILL.md", "references/configuration.md", "references/automation.md",
-            "scripts/track_work.py", "scripts/test_track_work.py",
+            "references/issue-handover.md", "scripts/track_work.py",
+            "scripts/track_work_core.py", "scripts/track_work_github.py",
+            "scripts/track_work_service.py", "scripts/test_track_work.py",
             "agents/openai.yaml", "assets/icon.svg",
         ):
             self.assertTrue((skill / relative).is_file(), relative)
         self.assertIn("name: track-work", read("skills/track-work/SKILL.md"))
         self.assertIn("skills/track-work/SKILL.md", read("README.md"))
         self.assertIn("Test track-work", read(".github/workflows/ci.yml"))
-        script = read("skills/track-work/scripts/track_work.py")
+        combined = " ".join(
+            read(str(path.relative_to(ROOT)))
+            for path in (skill / "SKILL.md", skill / "references" / "issue-handover.md",
+                         skill / "scripts" / "track_work_core.py",
+                         skill / "scripts" / "track_work_github.py",
+                         skill / "scripts" / "track_work_service.py")
+        ).lower()
         for guard in (
-            "never close issues", "dry_run", "archived", "viewer_can_update",
-            "permission_denied", "issue_not_found", "field_missing",
+            "development-hq", "track-work:handover:start", "issue_only",
+            "partial", "reopened", "not_planned", "privacy_violation",
+            "path_not_allowed", "untrusted",
         ):
-            self.assertIn(guard.lower(), (script + read("skills/track-work/SKILL.md")).lower())
+            self.assertIn(guard, combined)
 
     def test_skills_in_install_guidance(self):
         readme = read("README.md")

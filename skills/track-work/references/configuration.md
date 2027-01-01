@@ -6,62 +6,63 @@ Provide the target project through one of these layers (highest precedence
 first):
 
 1. CLI flags: `--project-url URL` or `--project TITLE` or `--project-number N`,
-   plus `--owner LOGIN` (or `@me`) when required.
+   plus `--owner LOGIN` (or `@me`) when required, and optional
+   `--tracking-label NAME`.
 2. Environment variables: `TRACK_WORK_PROJECT_URL`,
-   `TRACK_WORK_PROJECT`, `TRACK_WORK_PROJECT_NUMBER`,
-   `TRACK_WORK_OWNER`.
+   `TRACK_WORK_PROJECT`, `TRACK_WORK_PROJECT_NUMBER`, `TRACK_WORK_OWNER`,
+   `TRACK_WORK_TRACKING_LABEL`.
 3. Repository config at `.github/track-work.json` in the current directory or
-   an ancestor.
+   an ancestor up to the Git repository root.
 4. User config at `$XDG_CONFIG_HOME/track-work/config.json` (falling back to
    `~/.config/track-work/config.json`).
 
-`--config PATH` replaces file discovery with that explicit file. Environment
-and CLI values still override it. A selector in a higher layer replaces the
-selector from lower layers; conflicting selectors within one layer fail closed.
+`--config PATH` replaces file discovery with that explicit trusted file.
+Environment and CLI values still override it. A selector in a higher layer
+replaces lower-layer selectors; conflicting selectors within one layer fail
+closed.
 
-Schema (all keys optional except exactly one selector and an owner unless the
-URL supplies it):
+Schema (exactly one selector and an owner unless the URL supplies it):
 
 ```json
 {
   "owner": "OWNER",
-  "project": "PROJECT_TITLE"
+  "project": "PROJECT_TITLE",
+  "tracking_label": "development-hq"
 }
 ```
 
-or `project_number` (positive integer) or
-`project_url` (`https://github.com/users/OWNER/projects/N` or the `orgs`
-equivalent). Unknown keys, invalid types and malformed URLs fail closed.
+Use `project_number` (positive integer) or `project_url`
+(`https://github.com/users/OWNER/projects/N` or the `orgs` equivalent) instead
+of `project`. Unknown keys, invalid types and malformed URLs fail closed.
+
+Config and plan paths must resolve inside trusted roots: the working
+directory, the Git repository root if present, or the user config directory.
+Symlinks and paths escaping those roots fail with `path_not_allowed`.
 
 ## Required project fields
 
-The project must define these fields before `update` or `maintain` can apply
-changes:
+The project must define these fields before project updates or maintenance:
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `Status` | Single select | Must include a `Done` option for maintenance |
+| `Status` | Single select | Must include `Backlog` for reopen restoration and `Done` for maintenance |
 | `Priority` | Single select | Options discovered from the project |
 | `Next action` | Text | Concise next step |
 | `Waiting on` | Single select | Options identify the responsible party |
-| `Discussion` | Text | Non-empty values must contain a safe http(s) URL |
+| `Discussion` | Text | Project-only conversation URL; never published to issues |
 
 The script reads options from the project and validates supplied values
-against them; it never creates or renames fields, options or views. Use
-`discover` to inspect field IDs, options, views, workflows and missing fields.
+against them; it never creates or renames project fields, options or views.
+Tracked issues also receive the configured tracking label and one managed
+handover section as described in [issue-handover.md](issue-handover.md).
 
-## Issue references
+## Issue references and plan format
 
-- `OWNER/REPO#123`
-- `https://github.com/OWNER/REPO/issues/123`
-- `123` together with `--repo OWNER/REPO` (or `repo` in a plan item)
+Issue references accept `OWNER/REPO#123`,
+`https://github.com/OWNER/REPO/issues/123`, or `123` with `--repo OWNER/REPO`.
+Pull requests, malformed repos and zero issue numbers are rejected.
 
-Pull request references, malformed repo names and zero issue numbers are
-rejected.
-
-## Reconciliation plan
-
-`reconcile --input FILE` reads a JSON object with an `items` array. Each item
+`reconcile --input FILE` accepts a JSON object with an `items` array. Each item
 requires an issue reference and may include only supplied fields:
 
 ```json
@@ -72,51 +73,56 @@ requires an issue reference and may include only supplied fields:
       "status": "In progress",
       "priority": "P1",
       "waiting_on": "Agent",
-      "next_action": "Implement and validate the scoped change"
-    },
-    {
-      "repo": "OWNER/OTHER",
-      "number": 456,
-      "status": "Review",
-      "waiting_on": "Owner",
-      "discussion": "https://github.com/OWNER/OTHER/issues/456"
+      "next_action": "Implement and validate the scoped change",
+      "related": ["#120", "OWNER/OTHER#456"],
+      "blockers": "None recorded"
     }
   ]
 }
 ```
 
-Use `issue` or `repo` + `number`, not both. Unknown keys, duplicate issue
-entries, empty text, invalid option names and discussions without a safe URL
-fail the whole plan before mutations. Omitted fields are left untouched.
+Use `issue` or `repo` + `number`, not both. Optional `related` is a list of
+GitHub issue/PR references or URLs; `blockers` is text (empty clears it).
+Unknown keys, duplicate issue entries, invalid option names, unsafe discussion
+URLs, credential-like values and public-issue private links fail validation
+before mutations. Omitted fields and sections are preserved.
 
-Closed issues can only be assigned `Done`; open issues cannot be assigned
-`Done`. This prevents marking unfinished work complete or contradicting issue
-state.
+State rules:
+
+- Open issues cannot be assigned Done.
+- Closed-completed issues require Done when status is supplied.
+- Closed-not-planned issues cannot be assigned Done.
+- `--issue-only` on `update`/`reconcile` skips project discovery and updates
+  only issue labels/handover metadata when explicitly authorized.
 
 ## Output and exit codes
 
-All commands print JSON. Successful output includes `ok: true`, the command,
-project identity, configuration sources for discovery, results and summaries.
-Dry-run results use `would_add`, `would_update`, `would_mark_done` and
-`would_archive`; apply results use `added`, `updated`, `marked_done` and
-`archived`. Failures print `{"ok": false, "error": {"kind": "...",
-"message": "..."}}` to stderr without raw command output or credentials.
+All commands print JSON. Successful output includes `ok: true`, project
+identity, configuration sources for discovery, structured per-item results,
+summaries and any warnings. Results expose `project` actions, `issue_metadata`
+label/handover actions, `sync_status` (`synced`, `unchanged`, `planned`,
+`partial`, `failed`), changed fields and sanitized `errors`. Dry-run actions
+use `would_*` prefixes. Failures print
+`{"ok": false, "error": {"kind": "...", "message": "..."}}` to stderr without
+raw command output or credentials.
 
 | Code | Meaning |
 | --- | --- |
 | `0` | Completed, planned (dry-run) or unchanged |
-| `2` | Invalid config/plan/input, missing project/field/issue or option |
+| `2` | Invalid config/plan/input, missing project/field/issue, unsafe path or privacy violation |
 | `3` | GitHub CLI unavailable/unauthenticated or permission denied |
-| `4` | API failure, timeout or malformed response |
+| `4` | API failure, timeout, malformed response or partial synchronization errors |
 
-Apply operations are idempotent; after a partial failure, inspect current
-state and re-run the same command. Ambiguous add-item failures are re-checked
-by identity before retrying.
+Apply operations are idempotent. Per-item project and issue stages attempt
+independently; ambiguous write failures are checked by read-back before
+failing. After partial errors inspect structured results and re-run the same
+command; retries safely complete remaining work without duplicates.
 
 ## Permissions and limits
 
 Reading projects requires an authenticated GitHub CLI token with
-`read:project`; applying changes requires `project`. If `viewer_can_update` is
-false, dry-runs still report the plan and apply fails with a permission error.
-The skill uses only supported GitHub CLI/GraphQL APIs and does not require
-extra workflows, paid services or repository-specific scripts.
+`read:project`; project updates require `project`; issue label/body updates
+require repository issue write permission. If project updates are unavailable,
+retry with explicit `--issue-only` authorization. The skill uses supported
+GitHub CLI/GraphQL APIs and does not require extra workflows, paid services or
+repository-specific scripts.
