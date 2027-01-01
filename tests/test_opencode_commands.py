@@ -23,8 +23,9 @@ SKILL_REFERENCES = {
 class OpenCodeCommandTests(unittest.TestCase):
     def test_exact_command_inventory(self):
         self.assertEqual(
-            {p.name for p in COMMANDS.iterdir()},
-            {name + ".md" for name in AGENTS},
+            {p.name for p in COMMANDS.iterdir()
+             if p.is_file() and p.suffix in (".md", ".py")},
+            {name + ".md" for name in AGENTS} | {"cleanup_plan.py"},
         )
 
     def test_command_frontmatter_and_arguments(self):
@@ -136,6 +137,7 @@ class OpenCodeCommandTests(unittest.TestCase):
         body = (COMMANDS / "cleanup.md").read_text(encoding="utf-8")
         self.assertIn("## Inspect and preview", body)
         self.assertIn("## Apply confirmed plan", body)
+        self.assertTrue((COMMANDS / "cleanup_plan.py").is_file())
         safeguards = (
             "No cleanup is authorized by invocation alone",
             "explicit confirmation of the exact plan before any cleanup mutation",
@@ -155,6 +157,20 @@ class OpenCodeCommandTests(unittest.TestCase):
             "Never force removal or branch deletion",
             "delete tags or remote branches",
             "Honor Git refusals",
+            "cleanup_plan.py",
+            "evidence-schema",
+            "exact plan digest",
+            "separate worktree removal and local branch cleanup plans",
+            "independent of branch retention",
+            "squash and rebase merges",
+            "without automatically retaining unused worktrees",
+            "ignored/generated artifacts",
+            "remediation suggestions",
+            "reused/changed tips",
+            "active stack dependencies",
+            "fingerprints",
+            "skips changed candidates",
+            "only normal non-forced Git deletion",
         )
         for safeguard in safeguards:
             with self.subTest(safeguard=safeguard):

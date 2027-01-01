@@ -1,0 +1,842 @@
+"""Offline regression tests for the deterministic OpenCode /cleanup planner.
+
+All Git operations run against disposable repositories and local bare remotes.
+No live GitHub API calls, remote network access or real user worktrees are used.
+"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+PLANNER_PATH = ROOT / "commands" / "opencode" / "cleanup_plan.py"
+
+spec = importlib.util.spec_from_file_location("cleanup_plan", PLANNER_PATH)
+cleanup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cleanup)
+
+OWNER = "owner/repo"
+FORK = "forker/repo"
+
+
+class GitFixture:
+    def __init__(self, testcase):
+        self.test = testcase
+        self.temp = tempfile.TemporaryDirectory()
+        testcase.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.origin = self.base / "origin.git"
+        self.fork = self.base / "fork.git"
+        self.work = self.base / "repo"
+        self.git("init", "--bare", "-q", "-b", "main", str(self.origin))
+        self.git("init", "--bare", "-q", "-b", "main", str(self.fork))
+        self.git("init", "-q", "-b", "main", str(self.work))
+        self.git("config", "user.name", "Test", cwd=self.work)
+        self.git("config", "user.email", "test@example.invalid", cwd=self.work)
+        self.git("config", "core.autocrlf", "false", cwd=self.work)
+        self.write("README.md", "initial\n", self.work)
+        self.commit("initial", self.work)
+        self.git("remote", "add", "origin", str(self.origin), cwd=self.work)
+        self.git("push", "-q", "-u", "origin", "main", cwd=self.work)
+
+    def git(self, *args, cwd=None, check=True):
+        result = subprocess.run(
+            ["git", *map(str, args)],
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "GIT_TERMINAL_PROMPT": "0",
+                "LC_ALL": "C",
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            },
+        )
+        if check and result.returncode != 0:
+            raise AssertionError(
+                "git %s failed (%s): %s" % (
+                    " ".join(map(str, args)), result.returncode,
+                    result.stderr or result.stdout,
+                )
+            )
+        return result.stdout.strip()
+
+    def write(self, relative, content, root):
+        path = Path(root) / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def commit(self, message, root):
+        self.git("add", "-A", cwd=root)
+        self.git("commit", "-q", "-m", message, cwd=root)
+        return self.git("rev-parse", "HEAD", cwd=root)
+
+    def add_branch(self, branch, *, start="main", filename=None, content="change\n"):
+        filename = filename or ("%s.txt" % branch.replace("/", "-"))
+        self.git("worktree", "add", "-q", "-b", branch,
+                 str(self.base / "worktrees" / branch.replace("/", "-")), start,
+                 cwd=self.work)
+        path = self.base / "worktrees" / branch.replace("/", "-")
+        self.write(filename, content, path)
+        tip = self.commit("add %s" % branch, path)
+        return path, tip
+
+    def add_clean_pushed_worktree(self, branch):
+        path, tip = self.add_branch(branch)
+        self.git("push", "-q", "-u", "origin", branch, cwd=path)
+        return path, tip
+
+    def branch_tip(self, branch):
+        return self.git("rev-parse", branch, cwd=self.work)
+
+    def remote_tip(self, branch, remote="origin"):
+        output = self.git("ls-remote", "--heads", remote, "refs/heads/" + branch, cwd=self.work)
+        return output.split()[0] if output else None
+
+    def advance_main(self, filename="main-extra.txt", content="main\n"):
+        self.write(filename, content, self.work)
+        sha = self.commit("advance main", self.work)
+        self.git("push", "-q", "origin", "main", cwd=self.work)
+        return sha
+
+    def squash_merge_commit(self, branch):
+        """Create a squash-like commit on main and publish it."""
+        tip = self.branch_tip(branch)
+        self.write("squashed.txt", "squashed %s\n" % branch, self.work)
+        sha = self.commit("squash %s" % branch, self.work)
+        self.git("push", "-q", "origin", "main", cwd=self.work)
+        return sha, tip
+
+    def rebase_merge_commit(self, branch):
+        """Create a rebased commit on main and publish it."""
+        tip = self.branch_tip(branch)
+        self.write("rebased.txt", "rebased %s\n" % branch, self.work)
+        sha = self.commit("rebase %s" % branch, self.work)
+        self.git("push", "-q", "origin", "main", cwd=self.work)
+        return sha, tip
+
+    def merge_main(self, branch):
+        self.git("merge", "-q", "--no-ff", branch, "-m", "merge %s" % branch, cwd=self.work)
+        self.git("push", "-q", "origin", "main", cwd=self.work)
+        return self.git("rev-parse", "HEAD", cwd=self.work)
+
+    def external(self, **overrides):
+        data = {
+            "repository": {
+                "identity": OWNER,
+                "verified": True,
+                "stale": False,
+            },
+            "remotes": {
+                "origin": {
+                    "repository": OWNER,
+                    "verified": True,
+                    "stale": False,
+                },
+            },
+            "integration": {
+                "branch": "main",
+                "remote": "origin",
+            },
+            "protected_branches": ["main"],
+            "pr_status": {
+                "status": "available",
+                "verified": True,
+                "stale": False,
+                "repository": OWNER,
+            },
+            "prs": [],
+            "stack_status": {
+                "status": "available",
+                "verified": True,
+                "stale": False,
+                "repository": OWNER,
+            },
+            "stacks": [],
+            "in_use_worktrees": [],
+            "in_use_branches": [],
+        }
+        data.update(overrides)
+        return data
+
+    def pr(self, **overrides):
+        data = {
+            "number": 1,
+            "repository": OWNER,
+            "base_repository": OWNER,
+            "base_ref": "main",
+            "head_repository": OWNER,
+            "head_ref": "feature",
+            "head_sha": None,
+            "state": "open",
+            "merged": False,
+            "merge_commit_sha": None,
+            "verified": True,
+            "stale": False,
+        }
+        data.update(overrides)
+        return data
+
+
+def find_worktree(plan, path, eligible=None):
+    path = os.path.realpath(str(path))
+    sections = ("eligible", "excluded") if eligible is None else (eligible,)
+    for section in sections:
+        for item in plan["worktrees"][section]:
+            if os.path.realpath(item["path"]) == path:
+                return item
+    return None
+
+
+def find_branch(plan, branch, eligible=None):
+    sections = ("eligible", "excluded") if eligible is None else (eligible,)
+    for section in sections:
+        for item in plan["branches"][section]:
+            if item["branch"] == branch:
+                return item
+    return None
+
+
+class CleanupPlannerTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = GitFixture(self)
+        self.f = self.fixture
+
+    def plan(self, external=None, repo=None):
+        return cleanup.plan_repository(
+            repo or self.f.work,
+            external if external is not None else self.f.external(),
+        )
+
+    def apply(self, plan, external_loader, confirm_unused=None):
+        if confirm_unused is None:
+            confirm_unused = [
+                item["path"] for item in plan["worktrees"]["eligible"]
+            ]
+        return cleanup.apply_plan(
+            plan,
+            confirm_plan=plan["plan_digest"],
+            confirm_unused=confirm_unused,
+            repo_path=self.f.work,
+            external_loader=external_loader,
+        )
+
+    def test_pushed_open_pr_worktree_is_removable_but_branch_is_retained(self):
+        path, tip = self.f.add_clean_pushed_worktree("feature")
+        pr = self.f.pr(head_ref="feature", head_sha=tip, state="open", merged=False)
+        plan = self.plan(self.f.external(prs=[pr]))
+
+        worktree = find_worktree(plan, path, "eligible")
+        self.assertIsNotNone(worktree)
+        self.assertIn("verified-pushed", worktree["reasons"])
+        self.assertIn("unused-confirmation-required", worktree["reasons"])
+        self.assertTrue(worktree["requires_unused_confirmation"])
+        self.assertEqual(worktree["evidence"]["published"]["remote"], "origin")
+
+        branch = find_branch(plan, "feature", "excluded")
+        self.assertIn("open-pr-head", branch["reasons"])
+        self.assertIn("pushed-not-merged", branch["reasons"])
+
+        result = self.apply(plan, lambda: self.f.external(prs=[pr]))
+        self.assertEqual(result["actions"][0]["status"], "removed")
+        self.assertFalse(path.exists())
+        self.assertIsNotNone(self.f.remote_tip("feature"))
+        self.assertEqual(self.f.branch_tip("feature"), tip)
+
+    def test_pushed_branch_without_pr_removes_worktree_only(self):
+        path, _tip = self.f.add_clean_pushed_worktree("feature")
+        plan = self.plan()
+        self.assertIsNotNone(find_worktree(plan, path, "eligible"))
+        branch = find_branch(plan, "feature", "excluded")
+        self.assertIn("pushed-not-merged", branch["reasons"])
+        self.assertNotIn("open-pr-head", branch["reasons"])
+
+    def test_normal_merge_allows_both_removals(self):
+        path, tip = self.f.add_branch("feature")
+        merge_sha = self.f.merge_main("feature")
+        plan = self.plan()
+        worktree = find_worktree(plan, path, "eligible")
+        self.assertIn("verified-merged", worktree["reasons"])
+        branch = find_branch(plan, "feature", "eligible")
+        self.assertEqual(branch["evidence"]["merged"]["kind"], "ancestry")
+        self.assertEqual(branch["evidence"]["merged"]["integration_tip"], merge_sha)
+        self.assertEqual(branch["evidence"]["merged"]["local_tip"], tip)
+
+        result = self.apply(plan, lambda: self.f.external())
+        self.assertEqual(
+            [a["status"] for a in result["actions"]],
+            ["removed", "deleted"],
+        )
+        self.assertFalse(path.exists())
+        self.assertNotIn("feature", self.f.git("branch", "--format=%(refname:short)", cwd=self.f.work))
+
+    def test_squash_merge_pr_allows_worktree_and_safe_branch_attempt(self):
+        path, tip = self.f.add_branch("feature")
+        merge_sha, _ = self.f.squash_merge_commit("feature")
+        self.assertNotEqual(self.f.work.joinpath("squashed.txt").exists(), False)
+        # Confirm the local branch tip is not an ancestor of main.
+        self.assertNotEqual(
+            subprocess.run(
+                ["git", "-C", str(self.f.work), "merge-base", "--is-ancestor", tip, merge_sha],
+            ).returncode, 0,
+        )
+        pr = self.f.pr(
+            number=7, head_ref="feature", head_sha=tip, state="closed",
+            merged=True, merge_commit_sha=merge_sha,
+        )
+        plan = self.plan(self.f.external(prs=[pr]))
+        worktree = find_worktree(plan, path, "eligible")
+        self.assertIn("verified-merged-pr", worktree["reasons"])
+        branch = find_branch(plan, "feature", "eligible")
+        self.assertEqual(branch["evidence"]["merged"]["kind"], "merged-pr")
+        self.assertEqual(branch["evidence"]["merged"]["head_sha"], tip)
+        self.assertEqual(branch["evidence"]["merged"]["merge_commit_sha"], merge_sha)
+
+        result = self.apply(plan, lambda: self.f.external(prs=[pr]))
+        self.assertEqual(result["actions"][0]["status"], "removed")
+        self.assertEqual(result["actions"][1]["status"], "retained")
+        self.assertEqual(result["actions"][1]["reason"], "git-refused-safe-branch-delete")
+        self.assertFalse(path.exists())
+        self.assertEqual(self.f.branch_tip("feature"), tip)
+
+    def test_rebase_merge_pr_allows_worktree_and_branch_eligibility(self):
+        path, tip = self.f.add_branch("feature")
+        merge_sha, _ = self.f.rebase_merge_commit("feature")
+        pr = self.f.pr(
+            number=8, head_ref="feature", head_sha=tip, state="merged",
+            merged=True, merge_commit_sha=merge_sha,
+        )
+        plan = self.plan(self.f.external(prs=[pr]))
+        self.assertIsNotNone(find_worktree(plan, path, "eligible"))
+        branch = find_branch(plan, "feature", "eligible")
+        self.assertEqual(branch["evidence"]["merged"]["kind"], "merged-pr")
+
+    def test_changed_or_reused_pr_head_does_not_justify_cleanup(self):
+        path, old_tip = self.f.add_branch("feature")
+        merge_sha = self.f.advance_main("squash.txt", "squashed\n")
+        self.f.write("later.txt", "later\n", path)
+        new_tip = self.f.commit("later local commit", path)
+        self.assertNotEqual(old_tip, new_tip)
+        pr = self.f.pr(
+            number=9, head_ref="feature", head_sha=old_tip, state="closed",
+            merged=True, merge_commit_sha=merge_sha,
+        )
+        plan = self.plan(self.f.external(prs=[pr]))
+        worktree = find_worktree(plan, path, "excluded")
+        self.assertIn("reused-branch-or-changed-pr-head", worktree["reasons"])
+        self.assertIn("unpushed-commits", worktree["reasons"])
+        branch = find_branch(plan, "feature", "excluded")
+        self.assertIn("reused-branch-or-changed-pr-head", branch["reasons"])
+        self.assertIn("unpushed-commits", branch["reasons"])
+
+    def test_unpushed_commits_protect_worktree_and_branch(self):
+        path, _tip = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("unpushed.txt", "unpushed\n", path)
+        self.f.commit("unpushed", path)
+        plan = self.plan()
+        worktree = find_worktree(plan, path, "excluded")
+        self.assertIn("unpushed-commits", worktree["reasons"])
+        self.assertIn("not-published-or-merged", worktree["reasons"])
+        branch = find_branch(plan, "feature", "excluded")
+        self.assertIn("unpushed-commits", branch["reasons"])
+
+    def test_deleted_upstream_alone_is_not_cleanup_proof(self):
+        path, tip = self.f.add_clean_pushed_worktree("feature")
+        self.f.git("push", "-q", "origin", ":feature", cwd=self.f.work)
+        self.f.git("fetch", "-q", "--prune", "origin", cwd=self.f.work)
+        plan = self.plan()
+        worktree = find_worktree(plan, path, "excluded")
+        self.assertIn("upstream-gone", worktree["reasons"])
+        branch = find_branch(plan, "feature", "excluded")
+        self.assertIn("not-merged", branch["reasons"])
+        # The local commits are still unique; a gone upstream is not proof.
+        self.assertEqual(self.f.branch_tip("feature"), tip)
+
+    def test_dirty_untracked_and_ignored_files_are_distinguished(self):
+        self.f.write(".gitignore", "generated/\n", self.f.work)
+        self.f.commit("ignore generated", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+
+        dirty_path, _ = self.f.add_clean_pushed_worktree("dirty")
+        self.f.write("README.md", "changed\n", dirty_path)
+        self.f.write("untracked.txt", "untracked\n", dirty_path)
+        self.f.write("generated/out.txt", "generated\n", dirty_path)
+        pushed_dirty = self.f.branch_tip("dirty")
+
+        # The generated directory is ignored by inspectable status.
+        status = self.f.git("status", "--porcelain=v1", "--ignored=matching", cwd=dirty_path)
+        self.assertIn("!! generated/", status)
+
+        plan = self.plan()
+        worktree = find_worktree(plan, dirty_path, "excluded")
+        for reason in ("unstaged-changes", "untracked-files", "ignored-files"):
+            self.assertIn(reason, worktree["reasons"])
+        self.assertIn("generated/", worktree["details"]["ignored"])
+        self.assertIn("remediation", worktree["details"]["ignored_remediation"].lower())
+        self.assertEqual(self.f.branch_tip("dirty"), pushed_dirty)
+
+        # Even with a stale/different external flag, apply revalidates and keeps it.
+        result = self.apply(
+            plan,
+            lambda: self.f.external(),
+            confirm_unused=[item["path"] for item in plan["worktrees"]["eligible"]],
+        )
+        for action in result["actions"]:
+            self.assertNotEqual(action.get("path"), os.path.realpath(str(dirty_path)))
+        self.assertTrue(dirty_path.exists())
+        self.assertTrue((dirty_path / "generated/out.txt").exists())
+
+    def test_only_ignored_generated_file_blocks_cleanup(self):
+        self.f.write(".gitignore", "generated/\n", self.f.work)
+        self.f.commit("ignore generated", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("generated/artifact.bin", "binary\n", path)
+        plan = self.plan()
+        item = find_worktree(plan, path, "excluded")
+        self.assertEqual(item["reasons"], ["ignored-files"])
+        self.assertIn("ignored_remediation", item["details"])
+
+    def test_active_stack_dependency_preserves_branch_but_not_worktree(self):
+        base_path, base_tip = self.f.add_clean_pushed_worktree("feat/base")
+        child_path, child_tip = self.f.add_clean_pushed_worktree("feat/child")
+        external = self.f.external(
+            prs=[
+                self.f.pr(
+                    number=10, head_ref="feat/child", head_sha=child_tip,
+                    base_ref="feat/base", state="open", merged=False,
+                ),
+            ],
+            stacks=[{
+                "id": "stack-1", "repository": OWNER, "active": True,
+                "verified": True, "stale": False,
+                "branches": ["feat/base", "feat/child"],
+            }],
+        )
+        plan = self.plan(external)
+        self.assertIsNotNone(find_worktree(plan, base_path, "eligible"))
+        self.assertIsNotNone(find_worktree(plan, child_path, "eligible"))
+        base_branch = find_branch(plan, "feat/base", "excluded")
+        self.assertIn("open-pr-base", base_branch["reasons"])
+        self.assertIn("active-stack-dependency", base_branch["reasons"])
+        child_branch = find_branch(plan, "feat/child", "excluded")
+        self.assertIn("open-pr-head", child_branch["reasons"])
+        self.assertIn("active-stack-dependency", child_branch["reasons"])
+
+    def test_active_sessions_protect_worktree_and_branch(self):
+        path, _tip = self.f.add_clean_pushed_worktree("feature")
+        external = self.f.external(
+            in_use_worktrees=[str(path)],
+            in_use_branches=["feature"],
+        )
+        plan = self.plan(external)
+        worktree = find_worktree(plan, path, "excluded")
+        self.assertIn("active-session", worktree["reasons"])
+        self.assertIn("active-session-branch", worktree["reasons"])
+        branch = find_branch(plan, "feature", "excluded")
+        self.assertIn("active-session", branch["reasons"])
+
+    def test_remote_and_fork_identity_and_branch_without_upstream(self):
+        # Push without configuring an upstream, on a fork remote with verified identity.
+        path, tip = self.f.add_branch("feature")
+        self.f.git("remote", "add", "fork", str(self.f.fork), cwd=self.f.work)
+        self.f.git("push", "-q", "fork", "feature", cwd=self.f.work)
+        pr = self.f.pr(
+            number=11, head_ref="feature", head_sha=tip,
+            head_repository=FORK, state="open", merged=False,
+        )
+        external = self.f.external(prs=[pr])
+        external["remotes"]["fork"] = {
+            "repository": FORK, "verified": True, "stale": False,
+        }
+        plan = self.plan(external)
+        worktree = find_worktree(plan, path, "eligible")
+        self.assertIsNotNone(worktree)
+        self.assertEqual(worktree["evidence"]["published"]["repository"], FORK)
+        self.assertEqual(worktree["evidence"]["published"]["remote"], "fork")
+
+        # A second pushed branch without configured upstream or PR still proves
+        # publication from the unique verified remote of the authoritative repo.
+        plain_path, plain_tip = self.f.add_branch("plain")
+        self.f.git("push", "-q", "origin", "plain", cwd=self.f.work)
+        plain_plan = self.plan(external)
+        plain_worktree = find_worktree(plain_plan, plain_path, "eligible")
+        self.assertIsNotNone(plain_worktree)
+        self.assertEqual(plain_worktree["evidence"]["published"]["repository"], OWNER)
+        self.assertEqual(plain_worktree["evidence"]["published"]["local_tip"], plain_tip)
+
+        # A contradictory remote repository identity fails closed.
+        bad_external = self.f.external(prs=[pr])
+        bad_external["remotes"]["fork"] = {
+            "repository": "other/repo", "verified": True, "stale": False,
+        }
+        bad_plan = self.plan(bad_external)
+        self.assertIsNotNone(find_worktree(bad_plan, path, "excluded"))
+
+    def test_ambiguous_remote_proof_fails_closed(self):
+        path, tip = self.f.add_branch("feature")
+        self.f.git("remote", "add", "fork", str(self.f.fork), cwd=self.f.work)
+        self.f.git("push", "-q", "origin", "feature", cwd=self.f.work)
+        # Make the fork branch point at a different commit with the same name.
+        self.f.git("checkout", "-q", "-b", "other", "main", cwd=self.f.work)
+        self.f.write("fork.txt", "fork\n", self.f.work)
+        self.f.commit("fork commit", self.f.work)
+        self.f.git("push", "-q", "fork", "other:feature", cwd=self.f.work)
+        self.f.git("checkout", "-q", "main", cwd=self.f.work)
+
+        external = self.f.external()
+        external["remotes"]["fork"] = {
+            "repository": FORK, "verified": True, "stale": False,
+        }
+        plan = self.plan(external)
+        worktree = find_worktree(plan, path, "excluded")
+        self.assertIn("ambiguous-remote-proof", worktree["reasons"])
+        self.assertEqual(self.f.branch_tip("feature"), tip)
+
+    def test_protected_current_main_detached_locked_and_in_progress_worktrees(self):
+        # Protected branch worktree.
+        protected_path, _ = self.f.add_clean_pushed_worktree("release/1")
+        # Detached linked worktree.
+        detached_path = self.f.base / "worktrees" / "detached"
+        self.f.git("worktree", "add", "-q", "--detach", str(detached_path), "main",
+                   cwd=self.f.work)
+        # Locked linked worktree.
+        locked_path, _ = self.f.add_clean_pushed_worktree("locked-feature")
+        self.f.git("worktree", "lock", "--reason", "do not remove", str(locked_path),
+                   cwd=self.f.work)
+        # In-progress operation marker in a clean pushed linked worktree.
+        progress_path, _ = self.f.add_clean_pushed_worktree("progress")
+        git_dir = Path(self.f.git("rev-parse", "--absolute-git-dir", cwd=progress_path))
+        (git_dir / "MERGE_HEAD").write_text(self.f.branch_tip("main") + "\n")
+        # A linked worktree whose directory disappeared (prunable/inaccessible).
+        missing_path = self.f.base / "worktrees" / "missing"
+        self.f.git("worktree", "add", "-q", "-b", "missing-feature", str(missing_path),
+                   "main", cwd=self.f.work)
+        shutil.rmtree(missing_path)
+
+        external = self.f.external(protected_branches=["main", "release/*"])
+        plan = self.plan(external)
+        self.assertIn("main-worktree", find_worktree(plan, self.f.work, "excluded")["reasons"])
+        self.assertIn("protected-branch", find_worktree(plan, protected_path, "excluded")["reasons"])
+        self.assertIn("locked-worktree", find_worktree(plan, locked_path, "excluded")["reasons"])
+        self.assertIn("detached-worktree", find_worktree(plan, detached_path, "excluded")["reasons"])
+        progress_item = find_worktree(plan, progress_path, "excluded")
+        self.assertIn("git-operation-in-progress", progress_item["reasons"])
+        self.assertIn("merge", progress_item["details"]["in_progress"])
+        missing_item = find_worktree(plan, missing_path, "excluded")
+        self.assertIn("inaccessible-worktree", missing_item["reasons"])
+        self.assertIn("prunable-worktree", missing_item["reasons"])
+
+        # Calling the planner from a linked worktree marks it current.
+        current_plan = self.plan(external, repo=progress_path)
+        self.assertIsNotNone(find_worktree(current_plan, progress_path, "excluded"))
+        self.assertIn("current-worktree", find_worktree(current_plan, progress_path, "excluded")["reasons"])
+
+    def test_submodules_block_worktree_removal(self):
+        subrepo = self.f.base / "subrepo"
+        self.f.git("init", "-q", "-b", "main", str(subrepo))
+        self.f.git("config", "user.name", "Test", subrepo)
+        self.f.git("config", "user.email", "test@example.invalid", subrepo)
+        self.f.write("sub.txt", "sub\n", subrepo)
+        self.f.commit("sub", subrepo)
+        self.f.git("-c", "protocol.file.allow=always", "submodule", "add", "-q",
+                   str(subrepo), "sub", cwd=self.f.work)
+        self.f.commit("add submodule", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+        path, _ = self.f.add_branch("feature")
+        plan = self.plan()
+        item = find_worktree(plan, path, "excluded")
+        self.assertIn("submodules-present", item["reasons"])
+
+    def test_stale_and_unavailable_evidence_fails_closed(self):
+        path, tip = self.f.add_clean_pushed_worktree("feature")
+        open_pr = self.f.pr(head_ref="feature", head_sha=tip)
+
+        unavailable = self.f.external(
+            prs=[open_pr],
+            pr_status={
+                "status": "unavailable", "verified": False,
+                "stale": False, "repository": OWNER,
+            },
+        )
+        plan = self.plan(unavailable)
+        self.assertIn("pr-evidence-unavailable", find_worktree(plan, path, "excluded")["reasons"])
+        self.assertIn("pr-evidence-unavailable", find_branch(plan, "feature", "excluded")["reasons"])
+
+        stale_stack = self.f.external(
+            prs=[open_pr],
+            stack_status={
+                "status": "stale", "verified": True,
+                "stale": True, "repository": OWNER,
+            },
+        )
+        plan = self.plan(stale_stack)
+        self.assertIn("stack-evidence-stale", find_worktree(plan, path, "excluded")["reasons"])
+        self.assertIn("stack-evidence-stale", find_branch(plan, "feature", "excluded")["reasons"])
+
+        stale_tip = self.f.external(
+            integration={"branch": "main", "remote": "origin", "remote_tip": "a" * 40}
+        )
+        plan = self.plan(stale_tip)
+        self.assertIn("integration-evidence-stale", find_branch(plan, "feature", "excluded")["reasons"])
+        self.assertIn("integration-evidence-stale", find_worktree(plan, path, "excluded")["reasons"])
+
+        contradictory_pr = self.f.pr(head_ref="feature", head_sha=tip, state="open", merged=True)
+        plan = self.plan(self.f.external(prs=[contradictory_pr]))
+        self.assertIn("pr-state-contradictory", find_branch(plan, "feature", "excluded")["reasons"])
+
+        bad_policy = self.f.external(protected_branches="not-a-list")
+        plan = self.plan(bad_policy)
+        self.assertIn("policy-evidence-invalid", find_branch(plan, "feature", "excluded")["reasons"])
+
+        stale_integration_remote = self.f.external()
+        stale_integration_remote["remotes"]["origin"] = {
+            "repository": OWNER, "verified": True, "stale": True,
+        }
+        plan = self.plan(stale_integration_remote)
+        self.assertIn("integration-evidence-stale", find_worktree(plan, path, "excluded")["reasons"])
+        self.assertIn("integration-evidence-stale", find_branch(plan, "feature", "excluded")["reasons"])
+
+        # A stale fork remote fails closed for a branch without upstream/PR
+        # because publication could live on either verified remote.
+        plain_path, _ = self.f.add_branch("plain")
+        self.f.git("push", "-q", "origin", "plain", cwd=self.f.work)
+        self.f.git("remote", "add", "fork", str(self.f.fork), cwd=self.f.work)
+        stale_fork = self.f.external()
+        stale_fork["remotes"]["fork"] = {
+            "repository": FORK, "verified": True, "stale": True,
+        }
+        plan = self.plan(stale_fork)
+        self.assertIn("remote-evidence-stale", find_worktree(plan, plain_path, "excluded")["reasons"])
+
+    def test_ambiguous_or_contradictory_pr_evidence_fails_closed(self):
+        path, tip = self.f.add_clean_pushed_worktree("feature")
+        pr1 = self.f.pr(number=1, head_ref="feature", head_sha=tip, head_repository=OWNER)
+        pr2 = self.f.pr(number=2, head_ref="feature", head_sha=tip, head_repository=FORK)
+        external = self.f.external(prs=[pr1, pr2])
+        external["remotes"]["fork"] = {
+            "repository": FORK, "verified": True, "stale": False,
+        }
+        plan = self.plan(external)
+        self.assertIn("ambiguous-pr-evidence", find_branch(plan, "feature", "excluded")["reasons"])
+        self.assertIn("ambiguous-pr-evidence", find_worktree(plan, path, "excluded")["reasons"])
+
+        wrong_repo = self.f.pr(
+            head_ref="feature", head_sha=tip, base_repository="other/repo",
+        )
+        plan = self.plan(self.f.external(prs=[wrong_repo]))
+        self.assertIn("pr-repository-mismatch", find_branch(plan, "feature", "excluded")["reasons"])
+
+    def test_confirmation_and_unused_paths_are_required(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        plan = self.plan()
+
+        with self.assertRaisesRegex(cleanup.EvidenceError, "exact plan digest"):
+            cleanup.apply_plan(
+                plan,
+                confirm_plan="0" * 64,
+                confirm_unused=[path],
+                repo_path=self.f.work,
+                external_loader=lambda: self.f.external(),
+            )
+        with self.assertRaisesRegex(cleanup.EvidenceError, "confirmed unused worktrees"):
+            cleanup.apply_plan(
+                plan,
+                confirm_plan=plan["plan_digest"],
+                confirm_unused=[],
+                repo_path=self.f.work,
+                external_loader=lambda: self.f.external(),
+            )
+        self.assertTrue(path.exists())
+        self.assertIsNotNone(self.f.remote_tip("feature"))
+
+        tampered = json.loads(json.dumps(plan))
+        tampered["worktrees"]["eligible"][0]["path"] = str(self.f.base / "elsewhere")
+        with self.assertRaisesRegex(cleanup.EvidenceError, "plan digest"):
+            cleanup.apply_plan(
+                tampered,
+                confirm_plan=tampered["plan_digest"],
+                confirm_unused=[tampered["worktrees"]["eligible"][0]["path"]],
+                repo_path=self.f.work,
+                external_loader=lambda: self.f.external(),
+            )
+
+    def test_revalidation_skips_changed_candidates(self):
+        self.f.write(".gitignore", "generated/\n", self.f.work)
+        self.f.commit("ignore generated", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        plan = self.plan()
+        # Simulate a race after planning: an ignored/generated file appears.
+        self.f.write("generated/out.txt", "out\n", path)
+        result = self.apply(plan, lambda: self.f.external())
+        action = next(item for item in result["actions"] if item.get("path") == os.path.realpath(str(path)))
+        self.assertEqual(action["status"], "skipped")
+        self.assertEqual(action["reason"], "candidate-changed")
+        self.assertIn("ignored-files", action["details"]["reasons"])
+        self.assertTrue(path.exists())
+
+    def test_revalidation_skips_branch_that_moved_after_plan(self):
+        path, _ = self.f.add_branch("feature")
+        self.f.merge_main("feature")
+        plan = self.plan()
+        self.assertIsNotNone(find_worktree(plan, path, "eligible"))
+        self.assertIsNotNone(find_branch(plan, "feature", "eligible"))
+        self.f.write("after-plan.txt", "new local commit\n", path)
+        moved_tip = self.f.commit("move branch after planning", path)
+        result = self.apply(plan, lambda: self.f.external())
+        self.assertEqual([a["status"] for a in result["actions"]], ["skipped", "skipped"])
+        self.assertTrue(path.exists())
+        self.assertEqual(self.f.branch_tip("feature"), moved_tip)
+
+    def test_revalidation_rechecks_external_evidence_between_mutations(self):
+        first_path, _ = self.f.add_clean_pushed_worktree("first")
+        second_path, _ = self.f.add_clean_pushed_worktree("second")
+        plan = self.plan()
+        self.assertEqual(len(plan["worktrees"]["eligible"]), 2)
+        calls = {"count": 0}
+
+        def loader():
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return self.f.external()
+            return self.f.external(in_use_worktrees=[str(second_path)])
+
+        result = self.apply(plan, loader)
+        actions = {item.get("path"): item for item in result["actions"]}
+        self.assertEqual(actions[os.path.realpath(str(first_path))]["status"], "removed")
+        self.assertEqual(actions[os.path.realpath(str(second_path))]["status"], "skipped")
+        self.assertEqual(actions[os.path.realpath(str(second_path))]["reason"], "candidate-changed")
+        self.assertTrue(second_path.exists())
+
+    def test_worktree_removal_succeeds_even_when_branch_deletion_is_refused(self):
+        path, tip = self.f.add_branch("feature")
+        merge_sha = self.f.advance_main("squash.txt", "squash\n")
+        pr = self.f.pr(
+            number=12, head_ref="feature", head_sha=tip, state="closed",
+            merged=True, merge_commit_sha=merge_sha,
+        )
+        plan = self.plan(self.f.external(prs=[pr]))
+        result = self.apply(plan, lambda: self.f.external(prs=[pr]))
+        self.assertEqual(result["actions"][0]["kind"], "worktree")
+        self.assertEqual(result["actions"][0]["status"], "removed")
+        self.assertEqual(result["actions"][1]["kind"], "branch")
+        self.assertEqual(result["actions"][1]["status"], "retained")
+        self.assertEqual(result["actions"][1]["reason"], "git-refused-safe-branch-delete")
+        self.assertFalse(path.exists())
+        self.assertEqual(self.f.branch_tip("feature"), tip)
+
+    def test_branch_checked_out_in_retained_worktree_cannot_be_deleted(self):
+        path, _ = self.f.add_branch("feature")
+        self.f.merge_main("feature")
+        self.f.write("dirty.txt", "dirty\n", path)
+        plan = self.plan()
+        self.assertIsNone(find_branch(plan, "feature", "eligible"))
+        branch = find_branch(plan, "feature", "excluded")
+        self.assertIn("checked-out-in-retained-worktree", branch["reasons"])
+
+    def test_prune_scope_preview_is_preserved(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        external = self.f.external(prune={
+            "worktree_metadata": [{"path": "/missing/worktree", "reason": "gone"}],
+            "remote_tracking_refs": [{"remote": "origin", "ref": "refs/remotes/origin/old"}],
+        })
+        plan = self.plan(external)
+        self.assertEqual(plan["prune"]["worktree_metadata"][0]["path"], "/missing/worktree")
+        self.assertIn("refs/remotes/origin/old", cleanup.format_plan(plan))
+        self.assertIsNotNone(find_worktree(plan, path, "eligible"))
+
+    def test_plan_output_separates_worktrees_and_branches_with_evidence(self):
+        path, tip = self.f.add_clean_pushed_worktree("feature")
+        plan = self.plan()
+        text = cleanup.format_plan(plan)
+        self.assertIn("Worktree removal plan", text)
+        self.assertIn("Local branch cleanup plan", text)
+        self.assertIn("Plan digest:", text)
+        self.assertIn(tip, text)
+        self.assertIn(str(path), text)
+        self.assertEqual(plan["confirmations_required"]["plan_digest"], plan["plan_digest"])
+        self.assertEqual(
+            plan["confirmations_required"]["unused_worktrees"],
+            [os.path.realpath(str(path))],
+        )
+
+    def test_cli_plan_and_apply_round_trip(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        evidence_file = self.f.base / "evidence.json"
+        plan_file = self.f.base / "plan.json"
+        evidence_file.write_text(json.dumps(self.f.external()), encoding="utf-8")
+        plan_result = subprocess.run(
+            [
+                "python3", str(PLANNER_PATH), "plan",
+                "--repo", str(self.f.work),
+                "--external-evidence", str(evidence_file),
+                "--output", str(plan_file),
+                "--format", "json",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(plan_result.returncode, 0, plan_result.stderr)
+        plan = json.loads(plan_result.stdout)
+        self.assertEqual(plan, json.loads(plan_file.read_text(encoding="utf-8")))
+        self.assertIsNotNone(find_worktree(plan, path, "eligible"))
+
+        apply_result = subprocess.run(
+            [
+                "python3", str(PLANNER_PATH), "apply",
+                "--repo", str(self.f.work),
+                "--plan", str(plan_file),
+                "--external-evidence", str(evidence_file),
+                "--confirm-plan", plan["plan_digest"],
+                "--confirm-unused", str(path),
+                "--format", "json",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(apply_result.returncode, 0, apply_result.stderr)
+        result = json.loads(apply_result.stdout)
+        self.assertEqual(result["actions"][0]["status"], "removed")
+        self.assertFalse(path.exists())
+
+    def test_cli_rejects_missing_confirmation_without_mutation(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        evidence_file = self.f.base / "evidence.json"
+        plan_file = self.f.base / "plan.json"
+        evidence_file.write_text(json.dumps(self.f.external()), encoding="utf-8")
+        subprocess.run(
+            [
+                "python3", str(PLANNER_PATH), "plan",
+                "--repo", str(self.f.work),
+                "--external-evidence", str(evidence_file),
+                "--output", str(plan_file),
+                "--format", "json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        plan = json.loads(plan_file.read_text(encoding="utf-8"))
+        apply_result = subprocess.run(
+            [
+                "python3", str(PLANNER_PATH), "apply",
+                "--repo", str(self.f.work),
+                "--plan", str(plan_file),
+                "--external-evidence", str(evidence_file),
+                "--confirm-plan", "wrong",
+                "--confirm-unused", str(path),
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(apply_result.returncode, 0)
+        self.assertIn("exact plan digest", apply_result.stderr)
+        self.assertTrue(path.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

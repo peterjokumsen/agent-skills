@@ -9,7 +9,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/install-commands.sh"
 COMMANDS = ROOT / "commands/opencode"
-COMMAND_FILES = sorted(COMMANDS.glob("*.md"))
+COMMAND_FILES = sorted(
+    path for path in COMMANDS.iterdir()
+    if path.is_file() and path.suffix in (".md", ".py")
+)
 
 
 class InstallCommandsTests(unittest.TestCase):
@@ -51,6 +54,18 @@ class InstallCommandsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"Installed {len(COMMAND_FILES)}", result.stdout)
         self.assert_commands_installed(self.destination)
+
+    def test_cleanup_helper_is_installed_beside_command(self):
+        result = self.run_script("--destination", str(self.destination))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.destination / "cleanup_plan.py").read_bytes(),
+            (COMMANDS / "cleanup_plan.py").read_bytes(),
+        )
+        self.assertEqual(
+            (self.destination / "cleanup.md").read_bytes(),
+            (COMMANDS / "cleanup.md").read_bytes(),
+        )
 
     def test_short_destination_flag_and_equals_form(self):
         short_destination = self.tmp / "short-d"

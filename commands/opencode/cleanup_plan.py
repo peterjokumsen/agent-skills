@@ -1,0 +1,2085 @@
+#!/usr/bin/env python3
+"""Deterministic planner for safe OpenCode /cleanup worktree and branch cleanup.
+
+The planner separates evidence collection (Git, authoritative remote refs and
+caller-supplied GitHub PR/stack evidence) from eligibility decisions.  Worktree
+removal and local branch deletion are evaluated independently, and every
+mutation requires explicit confirmation of the exact plan plus a fresh
+revalidation immediately before the Git operation.
+
+Only Python's standard library is required.  The script never uses force
+flags, never deletes directories directly, and never mutates remote refs.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+GITHUB_SCP_RE = re.compile(r"^(?:[^@/]+@)?([^:/]+):(.+)$")
+
+IN_PROGRESS_MARKERS = {
+    "rebase-merge": "rebase",
+    "rebase-apply": "rebase",
+    "MERGE_HEAD": "merge",
+    "CHERRY_PICK_HEAD": "cherry-pick",
+    "REVERT_HEAD": "revert",
+    "BISECT_LOG": "bisect",
+    "BISECT_START": "bisect",
+    "sequencer": "sequencer",
+    "AM_HEAD": "am",
+}
+
+
+class EvidenceError(ValueError):
+    """Raised when required evidence is missing, malformed or contradictory."""
+
+
+def full_sha(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    return value if SHA_RE.fullmatch(value) else None
+
+
+def is_full_sha(value):
+    return full_sha(value) is not None
+
+
+def _normalize_repo_name(value):
+    value = value.strip()
+    if value.lower().endswith(".git"):
+        value = value[:-4]
+    return value.lower() if OWNER_REPO_RE.fullmatch(value) else None
+
+
+def parse_remote_repository(url):
+    """Return owner/repo for GitHub remotes, otherwise None."""
+    if not isinstance(url, str):
+        return None
+    url = url.strip()
+    host = None
+    path = None
+    if "://" in url:
+        rest = url.split("://", 1)[1]
+        if "/" not in rest:
+            return None
+        authority, path = rest.split("/", 1)
+        host = authority.rsplit("@", 1)[-1].split(":", 1)[0]
+    else:
+        match = GITHUB_SCP_RE.match(url)
+        if match:
+            host, path = match.groups()
+    if not host or not path:
+        return None
+    if host.lower() != "github.com":
+        return None
+    return _normalize_repo_name(path.strip("/"))
+
+
+def normalize_repository(value):
+    if isinstance(value, dict):
+        value = value.get("identity") or value.get("repository")
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if "://" in value or "@" in value or ":" in value:
+        parsed = parse_remote_repository(value)
+        if parsed:
+            return parsed
+    if value.lower().endswith(".git"):
+        value = value[:-4]
+    if value.startswith("github.com/"):
+        value = value[len("github.com/"):]
+    return _normalize_repo_name(value)
+
+
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def digest(value):
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _run_git(repo, *args, timeout=30, input_text=None):
+    env = os.environ.copy()
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("LC_ALL", "C")
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        input=input_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def _git_ok(repo, *args, timeout=30):
+    result = _run_git(repo, *args, timeout=timeout)
+    if result.returncode != 0:
+        raise EvidenceError(
+            "git %s failed: %s" % (
+                " ".join(args), (result.stderr or result.stdout).strip()
+            )
+        )
+    return result.stdout
+
+
+def _real(path):
+    return os.path.realpath(os.path.abspath(str(path)))
+
+
+def _parse_remote_heads(output):
+    heads = {}
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        if "\t" not in line:
+            raise EvidenceError("malformed ls-remote output")
+        sha, ref = line.split("\t", 1)
+        sha = full_sha(sha)
+        if not sha or not ref.startswith("refs/heads/"):
+            raise EvidenceError("malformed ls-remote ref")
+        branch = ref[len("refs/heads/"):]
+        if not branch or branch in heads:
+            raise EvidenceError("duplicate or empty remote branch")
+        heads[branch] = sha
+    return heads
+
+
+def collect_remote_heads(repo, remote):
+    try:
+        result = _run_git(repo, "ls-remote", "--heads", remote, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"status": "unavailable", "reason": str(exc), "heads": {}}
+    if result.returncode != 0:
+        return {
+            "status": "unavailable",
+            "reason": (result.stderr or result.stdout).strip() or "ls-remote failed",
+            "heads": {},
+        }
+    try:
+        return {"status": "available", "reason": None, "heads": _parse_remote_heads(result.stdout)}
+    except EvidenceError as exc:
+        return {"status": "stale", "reason": str(exc), "heads": {}}
+
+
+def parse_worktree_porcelain(data):
+    """Parse `git worktree list --porcelain -z` output."""
+    if isinstance(data, bytes):
+        text = data.decode("utf-8", "surrogateescape")
+    else:
+        text = data
+    records = []
+    current = {}
+    for token in text.split("\0"):
+        if token == "":
+            if current:
+                records.append(current)
+                current = {}
+            continue
+        if " " in token:
+            key, value = token.split(" ", 1)
+        else:
+            key, value = token, ""
+        if key == "worktree":
+            if current:
+                records.append(current)
+            current = {"path": value}
+        elif key == "HEAD":
+            current["head"] = value
+        elif key == "branch":
+            current["branch_ref"] = value
+        elif key == "detached":
+            current["detached"] = True
+        elif key == "bare":
+            current["bare"] = True
+        elif key == "locked":
+            current["locked"] = True
+            current["lock_reason"] = value or None
+        elif key == "prunable":
+            current["prunable"] = True
+            current["prunable_reason"] = value or None
+    if current:
+        records.append(current)
+    return records
+
+
+def parse_status_porcelain(data):
+    """Parse `git status --porcelain=v1 -z --ignored=matching` output."""
+    if isinstance(data, bytes):
+        tokens = [t.decode("utf-8", "replace") for t in data.split(b"\0")]
+    else:
+        tokens = data.split("\0")
+    status = {
+        "staged": [],
+        "unstaged": [],
+        "conflicted": [],
+        "untracked": [],
+        "ignored": [],
+    }
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if not token:
+            continue
+        if len(token) < 3 or token[2] != " ":
+            raise EvidenceError("malformed porcelain status entry")
+        xy = token[:2]
+        path = token[3:]
+        if "R" in xy or "C" in xy:
+            # Rename/copy entries include the original path as the next token.
+            index += 1
+        if xy in ("UU", "AA", "DD") or "U" in xy:
+            status["conflicted"].append(path)
+        else:
+            if xy[0] not in (" ", "?", "!"):
+                status["staged"].append(path)
+            if xy[1] not in (" ", "?", "!"):
+                status["unstaged"].append(path)
+        if xy == "??":
+            status["untracked"].append(path)
+        elif xy == "!!":
+            status["ignored"].append(path)
+    for key in status:
+        status[key].sort()
+    return status
+
+
+def _empty_status():
+    return {
+        "staged": [],
+        "unstaged": [],
+        "conflicted": [],
+        "untracked": [],
+        "ignored": [],
+    }
+
+
+def _collect_worktree_state(path):
+    state = {
+        "accessible": False,
+        "head": None,
+        "branch": None,
+        "detached": False,
+        "bare": False,
+        "locked": False,
+        "lock_reason": None,
+        "prunable": False,
+        "prunable_reason": None,
+        "status": _empty_status(),
+        "status_ok": False,
+        "in_progress": [],
+        "submodules": [],
+        "submodule_status_ok": True,
+    }
+    try:
+        head = _git_ok(path, "rev-parse", "--verify", "HEAD").strip()
+        git_dir = _git_ok(path, "rev-parse", "--absolute-git-dir").strip()
+    except (OSError, subprocess.SubprocessError, EvidenceError):
+        return state
+    state["accessible"] = True
+    state["head"] = full_sha(head) or head
+    state["in_progress"] = [
+        label
+        for marker, label in IN_PROGRESS_MARKERS.items()
+        if (Path(git_dir) / marker).exists()
+    ]
+    try:
+        result = _run_git(
+            path, "status", "--porcelain=v1", "-z", "--ignored=matching",
+            "--untracked-files=all",
+        )
+        if result.returncode == 0:
+            state["status"] = parse_status_porcelain(result.stdout)
+            state["status_ok"] = True
+        else:
+            state["status_error"] = (result.stderr or result.stdout).strip()
+    except (OSError, subprocess.SubprocessError, EvidenceError) as exc:
+        state["status_error"] = str(exc)
+    try:
+        result = _run_git(path, "submodule", "status", "--recursive")
+        if result.returncode == 0:
+            state["submodules"] = [
+                line for line in result.stdout.splitlines() if line.strip()
+            ]
+        else:
+            state["submodule_status_ok"] = False
+            state["submodule_error"] = (result.stderr or result.stdout).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        state["submodule_status_ok"] = False
+        state["submodule_error"] = str(exc)
+    return state
+
+
+def collect_local_git(repo_path):
+    root = _real(_git_ok(repo_path, "rev-parse", "--show-toplevel").strip())
+    try:
+        common = _git_ok(repo_path, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    except EvidenceError:
+        common = _git_ok(repo_path, "rev-parse", "--git-common-dir").strip()
+        if not os.path.isabs(common):
+            common = os.path.join(root, common)
+    common = _real(common)
+    current_worktree = _real(_git_ok(repo_path, "rev-parse", "--show-toplevel").strip())
+
+    raw_worktrees = parse_worktree_porcelain(
+        _git_ok(repo_path, "worktree", "list", "--porcelain", "-z")
+    )
+    worktrees = []
+    main_path = _real(raw_worktrees[0]["path"]) if raw_worktrees else None
+    for index, raw in enumerate(raw_worktrees):
+        listed_path = raw.get("path")
+        path = _real(listed_path) if listed_path else ""
+        entry = {
+            "path": path,
+            "listed_path": listed_path,
+            "is_main": index == 0 or path == main_path,
+            "is_current": path == current_worktree,
+            "branch": None,
+            "branch_ref": raw.get("branch_ref"),
+            "detached": bool(raw.get("detached")) or not raw.get("branch_ref"),
+            "bare": bool(raw.get("bare")),
+            "locked": bool(raw.get("locked")),
+            "lock_reason": raw.get("lock_reason"),
+            "prunable": bool(raw.get("prunable")),
+            "prunable_reason": raw.get("prunable_reason"),
+            "head": full_sha(raw.get("head")) or raw.get("head"),
+        }
+        if raw.get("branch_ref", "").startswith("refs/heads/"):
+            entry["branch"] = raw["branch_ref"][len("refs/heads/"):]
+        if path and os.path.isdir(path) and not entry["bare"]:
+            state = _collect_worktree_state(path)
+        else:
+            state = {
+                "accessible": False,
+                "head": entry["head"],
+                "branch": entry["branch"],
+                "detached": entry["detached"],
+                "bare": entry["bare"],
+                "locked": entry["locked"],
+                "lock_reason": entry["lock_reason"],
+                "prunable": entry["prunable"],
+                "prunable_reason": entry["prunable_reason"],
+                "status": _empty_status(),
+                "status_ok": False,
+                "in_progress": [],
+                "submodules": [],
+                "submodule_status_ok": True,
+            }
+            state["prunable"] = entry["prunable"] or not os.path.isdir(path)
+        if state["accessible"] and state["head"] and entry["head"] and state["head"] != entry["head"]:
+            entry["head_mismatch"] = True
+        entry.update({
+            "accessible": state["accessible"],
+            "head": state["head"] or entry["head"],
+            "branch": entry["branch"] or state["branch"],
+            "detached": entry["detached"] or state["detached"] or not (entry["branch"] or state["branch"]),
+            "bare": entry["bare"] or state["bare"],
+            "locked": entry["locked"] or state["locked"],
+            "lock_reason": entry["lock_reason"] or state["lock_reason"],
+            "prunable": entry["prunable"] or state["prunable"],
+            "prunable_reason": entry["prunable_reason"] or state["prunable_reason"],
+            "status": state["status"],
+            "status_ok": state["status_ok"],
+            "status_error": state.get("status_error"),
+            "in_progress": sorted(set(state["in_progress"])),
+            "submodules": state["submodules"],
+            "submodule_status_ok": state["submodule_status_ok"],
+            "submodule_error": state.get("submodule_error"),
+        })
+        worktrees.append(entry)
+
+    branches = []
+    branch_output = _git_ok(
+        repo_path, "for-each-ref",
+        "--format=%(refname:short)\t%(objectname)\t%(upstream)\t%(upstream:remotename)\t%(upstream:remoteref)\t%(upstream:track)",
+        "refs/heads/",
+    )
+    for line in branch_output.splitlines():
+        if not line.strip():
+            continue
+        fields = line.split("\t")
+        while len(fields) < 6:
+            fields.append("")
+        name, tip, upstream, upstream_remote, upstream_ref, upstream_track = fields[:6]
+        if not name:
+            continue
+        upstream_ref_short = upstream_ref
+        if upstream_ref_short.startswith("refs/heads/"):
+            upstream_ref_short = upstream_ref_short[len("refs/heads/"):]
+        elif upstream_ref_short.startswith("refs/remotes/") and upstream_ref_short.count("/") >= 3:
+            upstream_ref_short = upstream_ref_short.split("/", 3)[3]
+        upstream_name = None
+        if upstream.startswith("refs/remotes/"):
+            parts = upstream[len("refs/remotes/"):].split("/", 1)
+            if len(parts) == 2:
+                if not upstream_remote:
+                    upstream_remote = parts[0]
+                upstream_name = parts[1]
+        branches.append({
+            "name": name,
+            "tip": full_sha(tip) or tip,
+            "upstream": upstream or None,
+            "upstream_remote": upstream_remote or None,
+            "upstream_ref": upstream_ref_short or upstream_name or None,
+            "upstream_gone": "gone" in (upstream_track or "").lower(),
+            "upstream_track": upstream_track or "",
+        })
+
+    remotes = {}
+    for remote in [line.strip() for line in _git_ok(repo_path, "remote").splitlines() if line.strip()]:
+        try:
+            url = _git_ok(repo_path, "remote", "get-url", remote).strip()
+        except EvidenceError as exc:
+            url = None
+            url_error = str(exc)
+        else:
+            url_error = None
+        remotes[remote] = {"name": remote, "url": url, "url_error": url_error}
+    return {
+        "root": root,
+        "git_common_dir": common,
+        "current_worktree": current_worktree,
+        "main_worktree": main_path,
+        "worktrees": worktrees,
+        "branches": branches,
+        "remotes": remotes,
+    }
+
+
+def _object_exists(repo, sha):
+    if not is_full_sha(sha):
+        return False
+    result = _run_git(repo, "cat-file", "-e", "%s^{commit}" % sha)
+    return result.returncode == 0
+
+
+def _status_block(raw, label, repo_identity):
+    record = {"status": "unavailable", "reason": "missing %s evidence" % label}
+    if not isinstance(raw, dict):
+        return record
+    status = raw.get("status")
+    if status not in ("available", "stale", "unavailable"):
+        status = "unavailable"
+        record["reason"] = "invalid %s status" % label
+    elif raw.get("stale") is True:
+        status = "stale"
+        record["reason"] = raw.get("reason") or "%s evidence stale" % label
+    elif status == "available":
+        if raw.get("verified") is not True:
+            status = "unavailable"
+            record["reason"] = raw.get("reason") or "%s evidence unverified" % label
+        else:
+            repository = normalize_repository(raw.get("repository"))
+            if repository != repo_identity:
+                status = "contradiction"
+                record["reason"] = "%s repository identity mismatch" % label
+            else:
+                record["reason"] = None
+    elif raw.get("reason"):
+        record["reason"] = raw.get("reason")
+    record["status"] = status
+    return record
+
+
+def _normalize_pr_entry(raw):
+    if not isinstance(raw, dict):
+        return {"errors": ["pr-evidence-invalid"], "raw_valid": False}
+    errors = []
+    repository = normalize_repository(raw.get("repository"))
+    base_repository = normalize_repository(raw.get("base_repository"))
+    head_repository = normalize_repository(raw.get("head_repository"))
+    head_ref = raw.get("head_ref") if isinstance(raw.get("head_ref"), str) else None
+    base_ref = raw.get("base_ref") if isinstance(raw.get("base_ref"), str) else None
+    head_sha = full_sha(raw.get("head_sha"))
+    merge_commit_sha = full_sha(raw.get("merge_commit_sha"))
+    state = raw.get("state")
+    state = state.strip().lower() if isinstance(state, str) else None
+    merged = raw.get("merged")
+    if merged is None and "merged_at" in raw:
+        merged = raw.get("merged_at") is not None
+    if not isinstance(merged, bool):
+        errors.append("pr-merged-status-invalid")
+        merged = False
+    if not repository or not base_repository or not head_repository:
+        errors.append("pr-repository-identity-invalid")
+    if not head_ref or not base_ref:
+        errors.append("pr-ref-invalid")
+    if not head_sha:
+        errors.append("pr-head-sha-invalid")
+    if raw.get("verified") is not True:
+        errors.append("pr-evidence-unverified")
+    if raw.get("stale") is True:
+        errors.append("pr-evidence-stale")
+    if raw.get("contradictory") is True:
+        errors.append("pr-evidence-contradictory")
+    if state not in ("open", "closed", "merged"):
+        errors.append("pr-state-invalid")
+    is_open = state == "open"
+    is_merged = state in ("closed", "merged") and merged
+    if state == "open" and merged:
+        errors.append("pr-state-contradictory")
+    if state == "merged" and not merged:
+        errors.append("pr-state-contradictory")
+    if state == "closed" and not merged and raw.get("merged") is True:
+        errors.append("pr-state-contradictory")
+    if is_merged and not merge_commit_sha:
+        errors.append("pr-merge-commit-invalid")
+    return {
+        "raw_valid": True,
+        "number": raw.get("number"),
+        "repository": repository,
+        "base_repository": base_repository,
+        "head_repository": head_repository,
+        "head_ref": head_ref,
+        "base_ref": base_ref,
+        "head_sha": head_sha,
+        "merge_commit_sha": merge_commit_sha,
+        "state": state,
+        "merged": merged,
+        "is_open": is_open and not merged,
+        "is_merged": is_merged,
+        "is_closed_unmerged": state == "closed" and not merged,
+        "verified": raw.get("verified") is True,
+        "stale": raw.get("stale") is True,
+        "errors": errors,
+    }
+
+
+def _normalize_stack_entry(raw):
+    if not isinstance(raw, dict):
+        return {"errors": ["stack-evidence-invalid"], "active": False, "branches": []}
+    errors = []
+    repository = normalize_repository(raw.get("repository"))
+    if not repository:
+        errors.append("stack-repository-identity-invalid")
+    if raw.get("verified") is not True:
+        errors.append("stack-evidence-unverified")
+    if raw.get("stale") is True:
+        errors.append("stack-evidence-stale")
+    if raw.get("contradictory") is True:
+        errors.append("stack-evidence-contradictory")
+    active = raw.get("active")
+    if not isinstance(active, bool):
+        errors.append("stack-active-status-invalid")
+        active = False
+    raw_branches = raw.get("branches")
+    branches = []
+    if not isinstance(raw_branches, list):
+        errors.append("stack-branches-invalid")
+    else:
+        for item in raw_branches:
+            if isinstance(item, str):
+                branch = item
+            elif isinstance(item, dict):
+                branch = item.get("branch") or item.get("name")
+            else:
+                branch = None
+            if not isinstance(branch, str) or not branch.strip():
+                errors.append("stack-branches-invalid")
+            else:
+                branches.append(branch.strip())
+    return {
+        "repository": repository,
+        "active": active,
+        "verified": raw.get("verified") is True,
+        "stale": raw.get("stale") is True,
+        "branches": sorted(set(branches)),
+        "errors": sorted(set(errors)),
+    }
+
+
+def build_evidence(repo_path, external, protected_branches=None):
+    if not isinstance(external, dict):
+        raise EvidenceError("external evidence must be a JSON object")
+    local = collect_local_git(repo_path)
+    repository_raw = external.get("repository")
+    repository_identity = None
+    repository_status = "unavailable"
+    repository_reason = "missing repository evidence"
+    if isinstance(repository_raw, dict):
+        repository_identity = normalize_repository(repository_raw.get("identity"))
+        if not repository_identity:
+            repository_reason = "invalid repository identity"
+        elif repository_raw.get("verified") is not True:
+            repository_reason = repository_raw.get("reason") or "repository identity unverified"
+        elif repository_raw.get("stale") is True:
+            repository_status = "stale"
+            repository_reason = repository_raw.get("reason") or "repository evidence stale"
+        else:
+            repository_status = "available"
+            repository_reason = None
+    repository = {
+        "identity": repository_identity,
+        "status": repository_status,
+        "reason": repository_reason,
+        "root": local["root"],
+        "git_common_dir": local["git_common_dir"],
+        "current_worktree": local["current_worktree"],
+        "main_worktree": local["main_worktree"],
+    }
+
+    external_remotes = external.get("remotes")
+    if not isinstance(external_remotes, dict):
+        external_remotes = {}
+    remotes = {}
+    for name, local_remote in local["remotes"].items():
+        heads = collect_remote_heads(repo_path, name)
+        raw = external_remotes.get(name)
+        identity_verified = False
+        repository_name = None
+        reason = None
+        if not isinstance(raw, dict):
+            reason = "remote identity evidence missing"
+        else:
+            repository_name = normalize_repository(raw.get("repository"))
+            if not repository_name:
+                reason = "remote repository identity invalid"
+            elif raw.get("verified") is not True:
+                reason = raw.get("reason") or "remote identity unverified"
+            elif raw.get("stale") is True:
+                reason = raw.get("reason") or "remote identity evidence stale"
+            else:
+                parsed = parse_remote_repository(local_remote.get("url"))
+                if parsed and parsed != repository_name:
+                    reason = "remote URL identity mismatch"
+                else:
+                    identity_verified = True
+        status = "available"
+        remote_reason = None
+        if not identity_verified:
+            status = (
+                "stale"
+                if isinstance(raw, dict) and raw.get("stale") is True
+                else "unavailable"
+            )
+            remote_reason = reason
+        elif heads["status"] != "available":
+            status = heads["status"]
+            remote_reason = heads["reason"]
+        remotes[name] = {
+            "name": name,
+            "url": local_remote.get("url"),
+            "repository": repository_name,
+            "identity_verified": identity_verified,
+            "status": status,
+            "reason": remote_reason,
+            "heads": heads["heads"],
+        }
+
+    integration_raw = external.get("integration")
+    integration = {
+        "branch": None,
+        "remote": None,
+        "repository": None,
+        "local_tip": None,
+        "remote_tip": None,
+        "local_matches_remote": False,
+        "status": "unavailable",
+        "reason": "missing integration evidence",
+    }
+    if isinstance(integration_raw, dict):
+        branch_name = integration_raw.get("branch")
+        remote_name = integration_raw.get("remote")
+        integration["branch"] = branch_name if isinstance(branch_name, str) and branch_name else None
+        integration["remote"] = remote_name if isinstance(remote_name, str) and remote_name else None
+        if not integration["branch"] or not integration["remote"]:
+            integration["reason"] = "integration branch or remote missing"
+        elif repository_status != "available":
+            integration["reason"] = "repository identity unavailable"
+        else:
+            local_branch = next(
+                (b for b in local["branches"] if b["name"] == integration["branch"]), None
+            )
+            remote = remotes.get(integration["remote"])
+            if not local_branch:
+                integration["reason"] = "integration local branch missing"
+            elif not remote:
+                integration["reason"] = "integration remote not configured"
+            elif remote["status"] != "available":
+                integration["reason"] = remote["reason"] or "integration remote unavailable"
+                integration["status"] = remote["status"]
+            elif remote["repository"] != repository_identity:
+                integration["reason"] = "integration remote repository mismatch"
+                integration["status"] = "contradiction"
+            elif integration["branch"] not in remote["heads"]:
+                integration["reason"] = "integration remote branch missing"
+            else:
+                remote_tip = remote["heads"][integration["branch"]]
+                integration["repository"] = remote["repository"]
+                integration["remote_tip"] = remote_tip
+                integration["local_tip"] = local_branch["tip"]
+                integration["local_matches_remote"] = local_branch["tip"] == remote_tip
+                expected = integration_raw.get("remote_tip")
+                if expected is not None and full_sha(expected) != remote_tip:
+                    integration["status"] = "stale"
+                    integration["reason"] = "integration remote tip mismatch"
+                elif not _object_exists(local["root"], remote_tip):
+                    integration["status"] = "unavailable"
+                    integration["reason"] = "integration tip not available locally"
+                else:
+                    integration["status"] = "available"
+                    integration["reason"] = None
+
+    pr_evidence = _status_block(external.get("pr_status"), "pr", repository_identity)
+    raw_prs = external.get("prs")
+    if pr_evidence["status"] == "available" and not isinstance(raw_prs, list):
+        pr_evidence = {
+            "status": "unavailable",
+            "reason": "pr list missing or invalid",
+        }
+    prs = [_normalize_pr_entry(item) for item in raw_prs] if isinstance(raw_prs, list) else []
+
+    stack_evidence = _status_block(external.get("stack_status"), "stack", repository_identity)
+    raw_stacks = external.get("stacks")
+    if stack_evidence["status"] == "available" and not isinstance(raw_stacks, list):
+        stack_evidence = {
+            "status": "unavailable",
+            "reason": "stack list missing or invalid",
+        }
+    stacks = [_normalize_stack_entry(item) for item in raw_stacks] if isinstance(raw_stacks, list) else []
+
+    raw_in_use_worktrees = external.get("in_use_worktrees", [])
+    in_use_worktrees_valid = isinstance(raw_in_use_worktrees, list) and all(
+        isinstance(item, str) and item for item in raw_in_use_worktrees
+    )
+    in_use_worktrees = (
+        sorted({_real(item) for item in raw_in_use_worktrees})
+        if in_use_worktrees_valid else []
+    )
+    raw_in_use_branches = external.get("in_use_branches", [])
+    in_use_branches_valid = isinstance(raw_in_use_branches, list) and all(
+        isinstance(item, str) and item for item in raw_in_use_branches
+    )
+    in_use_branches = (
+        sorted(set(raw_in_use_branches)) if in_use_branches_valid else []
+    )
+
+    patterns = []
+    raw_patterns = external.get("protected_branches", [])
+    patterns_valid = (
+        isinstance(raw_patterns, list)
+        and all(isinstance(item, str) and item for item in raw_patterns)
+    )
+    if patterns_valid:
+        patterns.extend(raw_patterns)
+    if protected_branches:
+        patterns.extend(item for item in protected_branches if isinstance(item, str) and item)
+    patterns = sorted(set(patterns))
+
+    prune_raw = external.get("prune")
+    prune = {"worktree_metadata": [], "remote_tracking_refs": []}
+    if isinstance(prune_raw, dict):
+        for key in ("worktree_metadata", "remote_tracking_refs"):
+            value = prune_raw.get(key, [])
+            if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+                prune[key] = value
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "repository": repository,
+        "remotes": remotes,
+        "integration": integration,
+        "pr_evidence": pr_evidence,
+        "prs": prs,
+        "stack_evidence": stack_evidence,
+        "stacks": stacks,
+        "in_use_worktrees": in_use_worktrees,
+        "in_use_worktrees_valid": in_use_worktrees_valid,
+        "in_use_branches": in_use_branches,
+        "in_use_branches_valid": in_use_branches_valid,
+        "protected_branches": patterns,
+        "protected_branches_valid": patterns_valid,
+        "prune": prune,
+        "local": local,
+    }
+
+
+def _is_protected(branch, evidence, main_branch):
+    integration_branch = evidence["integration"]["branch"]
+    if branch == integration_branch:
+        return "integration-branch"
+    if main_branch and branch == main_branch:
+        return "main-branch"
+    for pattern in evidence.get("protected_branches", []):
+        if fnmatch.fnmatchcase(branch, pattern):
+            return "protected-branch"
+    return None
+
+
+def _analyze_prs(evidence):
+    repository = evidence["repository"]["identity"]
+    branches = {b["name"] for b in evidence["local"]["branches"]}
+    analysis = {
+        name: {
+            "block_reasons": [],
+            "details": {},
+            "open_heads": [],
+            "open_bases": [],
+            "merged_records": [],
+            "closed_records": [],
+            "head_repositories": set(),
+        }
+        for name in branches
+    }
+    global_reasons = []
+    pr_status = evidence["pr_evidence"]["status"]
+    if pr_status != "available":
+        return analysis, ["pr-evidence-%s" % pr_status]
+
+    for record in evidence["prs"]:
+        errors = set(record.get("errors", []))
+        if not record.get("raw_valid", True):
+            global_reasons.append("pr-evidence-invalid")
+            continue
+        head_ref = record.get("head_ref")
+        base_ref = record.get("base_ref")
+        relevant = sorted({
+            name for name in (head_ref, base_ref) if name in analysis
+        })
+        if record.get("repository") != repository or record.get("base_repository") != repository:
+            errors.add("pr-repository-mismatch")
+        if not relevant:
+            if errors:
+                global_reasons.append("pr-evidence-invalid")
+            continue
+        for name in relevant:
+            info = analysis[name]
+            if errors:
+                info["block_reasons"].extend(sorted(errors))
+                info["details"].setdefault("pr_errors", []).append({
+                    "number": record.get("number"),
+                    "errors": sorted(errors),
+                })
+            if record.get("head_ref") == name and record.get("head_repository"):
+                info["head_repositories"].add(record["head_repository"])
+            if record.get("is_open") and not errors:
+                if record.get("head_ref") == name:
+                    info["open_heads"].append({
+                        "number": record.get("number"),
+                        "head_repository": record.get("head_repository"),
+                        "head_sha": record.get("head_sha"),
+                    })
+                if record.get("base_ref") == name:
+                    info["open_bases"].append({
+                        "number": record.get("number"),
+                        "head_ref": record.get("head_ref"),
+                        "head_repository": record.get("head_repository"),
+                    })
+            if record.get("is_merged") and record.get("head_ref") == name and not errors:
+                info["merged_records"].append(record)
+            if record.get("is_closed_unmerged") and record.get("head_ref") == name:
+                info["closed_records"].append(record)
+
+    for name, info in analysis.items():
+        info["block_reasons"] = sorted(set(info["block_reasons"]))
+        open_heads = info["open_heads"]
+        distinct_heads = {(item["head_repository"], item["head_sha"]) for item in open_heads}
+        if len(open_heads) > 1 and len(distinct_heads) > 1:
+            info["block_reasons"].append("ambiguous-pr-evidence")
+            info["block_reasons"] = sorted(set(info["block_reasons"]))
+        info["head_repositories"] = sorted(info["head_repositories"])
+    return analysis, sorted(set(global_reasons))
+
+
+def _analyze_stacks(evidence):
+    active = set()
+    global_reasons = []
+    stack_status = evidence["stack_evidence"]["status"]
+    if stack_status != "available":
+        return active, ["stack-evidence-%s" % stack_status]
+    repository = evidence["repository"]["identity"]
+    for record in evidence["stacks"]:
+        errors = set(record.get("errors", []))
+        if record.get("repository") != repository:
+            errors.add("stack-repository-mismatch")
+        if errors:
+            global_reasons.append("stack-evidence-invalid")
+            continue
+        if record.get("active"):
+            active.update(record["branches"])
+    return active, sorted(set(global_reasons))
+
+
+def _ancestry_checker(repo, cache):
+    def check(ancestor, descendant):
+        key = (ancestor, descendant)
+        if key in cache:
+            return cache[key]
+        if not is_full_sha(ancestor) or not is_full_sha(descendant):
+            cache[key] = None
+            return None
+        if ancestor == descendant:
+            cache[key] = True
+            return True
+        try:
+            result = _run_git(repo, "merge-base", "--is-ancestor", ancestor, descendant)
+        except (OSError, subprocess.SubprocessError):
+            cache[key] = None
+            return None
+        if result.returncode == 0:
+            cache[key] = True
+        elif result.returncode == 1:
+            cache[key] = False
+        else:
+            cache[key] = None
+        return cache[key]
+    return check
+
+
+def _analyze_published(branch, evidence, branch_pr, ancestry):
+    remotes = evidence["remotes"]
+    expected_repositories = set()
+    expected_remote_names = set()
+    upstream_remote = branch.get("upstream_remote")
+    if upstream_remote:
+        expected_remote_names.add(upstream_remote)
+        remote = remotes.get(upstream_remote)
+        if remote and remote.get("repository"):
+            expected_repositories.add(remote["repository"])
+    for repo_name in branch_pr.get("head_repositories", []):
+        if repo_name:
+            expected_repositories.add(repo_name)
+
+    reasons = []
+    details = {"remote_failures": [], "checked": []}
+    candidates = []
+    possible_unpushed = False
+    saw_remote_branch = False
+    local_tip = branch["tip"]
+
+    for name in sorted(remotes):
+        remote = remotes[name]
+        relevant = (
+            not expected_repositories and not expected_remote_names
+        ) or name in expected_remote_names or (
+            remote.get("repository") in expected_repositories
+        )
+        if not relevant:
+            continue
+        if remote["status"] != "available":
+            details["remote_failures"].append({
+                "remote": name,
+                "status": remote["status"],
+                "reason": remote.get("reason") or remote["status"],
+            })
+            reasons.append("remote-evidence-%s" % remote["status"])
+            continue
+        ref_names = [branch["name"]]
+        if name == upstream_remote and branch.get("upstream_ref"):
+            ref_names.append(branch["upstream_ref"])
+        seen_refs = set()
+        for ref_name in ref_names:
+            if ref_name in seen_refs:
+                continue
+            seen_refs.add(ref_name)
+            if ref_name not in remote["heads"]:
+                continue
+            saw_remote_branch = True
+            remote_tip = full_sha(remote["heads"][ref_name])
+            details["checked"].append({
+                "remote": name,
+                "repository": remote.get("repository"),
+                "ref": "refs/heads/" + ref_name,
+                "remote_tip": remote_tip,
+            })
+            if not remote_tip:
+                continue
+            reachable = ancestry(local_tip, remote_tip)
+            if reachable is True:
+                candidates.append({
+                    "kind": "published",
+                    "remote": name,
+                    "repository": remote.get("repository"),
+                    "ref": "refs/heads/" + ref_name,
+                    "remote_tip": remote_tip,
+                    "local_tip": local_tip,
+                    "exact_tip_match": remote_tip == local_tip,
+                })
+            elif reachable is None:
+                reasons.append("remote-tip-unavailable")
+            elif ancestry(remote_tip, local_tip) is True:
+                possible_unpushed = True
+
+    if expected_remote_names:
+        for name in sorted(expected_remote_names):
+            if name not in remotes:
+                details["remote_failures"].append({
+                    "remote": name,
+                    "reason": "upstream remote not configured",
+                })
+    if expected_repositories and not any(
+        remote.get("repository") in expected_repositories for remote in remotes.values()
+    ):
+        details["remote_failures"].append({
+            "reason": "no configured remote matches verified repository identity",
+        })
+    if not expected_repositories and not expected_remote_names:
+        for name, remote in remotes.items():
+            if remote["status"] != "available":
+                details["remote_failures"].append({
+                    "remote": name,
+                    "status": remote["status"],
+                    "reason": remote.get("reason") or remote["status"],
+                })
+                reasons.append("remote-evidence-%s" % remote["status"])
+        # A remote with the same branch name outside the recorded set would
+        # make proof ambiguous, even if it was not yet queried successfully.
+        matching_names = [
+            name for name, remote in remotes.items()
+            if branch["name"] in remote.get("heads", {})
+        ]
+        if len(matching_names) > 1:
+            reasons.append("ambiguous-remote-proof")
+
+    unique_candidates = {}
+    for candidate in candidates:
+        key = (candidate["repository"], candidate["ref"], candidate["remote_tip"])
+        unique_candidates.setdefault(key, candidate)
+
+    if reasons or details["remote_failures"]:
+        if unique_candidates:
+            reasons.append("ambiguous-remote-proof" if len(unique_candidates) > 1
+                           else "remote-evidence-unavailable")
+        if details["remote_failures"] and not any(
+            reason.startswith("remote-evidence-") for reason in reasons
+        ):
+            reasons.append("remote-evidence-unavailable")
+        return {
+            "proof": None,
+            "reasons": sorted(set(reasons)),
+            "details": details,
+            "unpushed": possible_unpushed,
+        }
+
+    if unique_candidates:
+        if len(unique_candidates) > 1:
+            reasons.append("ambiguous-remote-proof")
+            return {
+                "proof": None,
+                "reasons": sorted(set(reasons + ["ambiguous-remote-proof"])),
+                "details": details,
+                "unpushed": possible_unpushed,
+            }
+        proof = sorted(
+            unique_candidates.values(),
+            key=lambda item: (
+                item["repository"] or "", item["ref"], item["remote"], item["remote_tip"],
+            ),
+        )[0]
+        return {"proof": proof, "reasons": [], "details": details, "unpushed": False}
+
+    if possible_unpushed or (not saw_remote_branch and not branch.get("upstream_gone")):
+        reasons.append("unpushed-commits")
+    if branch.get("upstream_gone"):
+        reasons.append("upstream-gone")
+    elif not saw_remote_branch:
+        reasons.append("not-pushed")
+    if branch.get("upstream") and branch.get("upstream_gone"):
+        details["upstream_gone"] = True
+    return {
+        "proof": None,
+        "reasons": sorted(set(reasons)),
+        "details": details,
+        "unpushed": possible_unpushed,
+    }
+
+
+def _analyze_merged(branch, evidence, branch_pr, ancestry):
+    integration = evidence["integration"]
+    integration_tip = integration.get("remote_tip")
+    reasons = []
+    details = {}
+    if integration.get("status") != "available" or not is_full_sha(integration_tip):
+        return {
+            "proof": None,
+            "reasons": ["integration-evidence-unavailable"],
+            "details": details,
+        }
+    exact = ancestry(branch["tip"], integration_tip)
+    if exact is True:
+        return {
+            "proof": {
+                "kind": "ancestry",
+                "integration_branch": integration.get("branch"),
+                "integration_tip": integration_tip,
+                "local_tip": branch["tip"],
+            },
+            "reasons": [],
+            "details": details,
+        }
+    if exact is None:
+        reasons.append("integration-ancestry-unavailable")
+
+    hidden_head = False
+    pr_proofs = []
+    for record in branch_pr.get("merged_records", []):
+        if record.get("head_sha") != branch["tip"]:
+            hidden_head = True
+            continue
+        merge_commit = record.get("merge_commit_sha")
+        integrated = ancestry(merge_commit, integration_tip)
+        if integrated is True:
+            pr_proofs.append({
+                "kind": "merged-pr",
+                "pr": record.get("number"),
+                "repository": record.get("repository"),
+                "head_repository": record.get("head_repository"),
+                "head_ref": record.get("head_ref"),
+                "head_sha": record.get("head_sha"),
+                "base_ref": record.get("base_ref"),
+                "merge_commit_sha": merge_commit,
+                "integration_branch": integration.get("branch"),
+                "integration_tip": integration_tip,
+            })
+        elif integrated is None:
+            reasons.append("merge-commit-unavailable")
+        else:
+            reasons.append("merged-pr-not-integrated")
+
+    if pr_proofs:
+        pr_proofs.sort(key=lambda item: (
+            item["pr"] if isinstance(item["pr"], int) else 0,
+            item["merge_commit_sha"],
+        ))
+        return {"proof": pr_proofs[0], "reasons": [], "details": details}
+    if hidden_head:
+        reasons.append("reused-branch-or-changed-pr-head")
+    if exact is False:
+        reasons.append("not-merged")
+    return {
+        "proof": None,
+        "reasons": sorted(set(reasons)),
+        "details": details,
+    }
+
+
+def _base_global_reasons(evidence):
+    reasons = []
+    repo = evidence["repository"]
+    if repo["status"] != "available":
+        reasons.append("repository-evidence-%s" % repo["status"])
+    integration = evidence["integration"]
+    if integration["status"] != "available":
+        reasons.append("integration-evidence-%s" % integration["status"])
+    pr_status = evidence["pr_evidence"]["status"]
+    if pr_status != "available":
+        reasons.append("pr-evidence-%s" % pr_status)
+    stack_status = evidence["stack_evidence"]["status"]
+    if stack_status != "available":
+        reasons.append("stack-evidence-%s" % stack_status)
+    if not evidence.get("in_use_worktrees_valid", True):
+        reasons.append("active-session-evidence-invalid")
+    if not evidence.get("in_use_branches_valid", True):
+        reasons.append("active-session-evidence-invalid")
+    if not evidence.get("protected_branches_valid", True):
+        reasons.append("policy-evidence-invalid")
+    return sorted(set(reasons))
+
+
+def evaluate(evidence, ancestry):
+    local = evidence["local"]
+    baseline = _base_global_reasons(evidence)
+    pr_analysis, pr_global = _analyze_prs(evidence)
+    active_stacks, stack_global = _analyze_stacks(evidence)
+    baseline = sorted(set(baseline + pr_global + stack_global))
+
+    branches_by_name = {branch["name"]: branch for branch in local["branches"]}
+    main_branch = None
+    if local.get("main_worktree"):
+        for wt in local["worktrees"]:
+            if wt.get("is_main") and wt.get("branch"):
+                main_branch = wt["branch"]
+                break
+    in_use_worktrees = set(evidence["in_use_worktrees"])
+    in_use_branches = set(evidence["in_use_branches"])
+    integration = evidence["integration"]
+    repository_identity = evidence["repository"]["identity"]
+
+    branch_context = {}
+    published_cache = {}
+    merged_cache = {}
+
+    def get_pr(name):
+        return pr_analysis.get(name, {
+            "block_reasons": [], "details": {}, "open_heads": [],
+            "open_bases": [], "merged_records": [], "closed_records": [],
+            "head_repositories": [],
+        })
+
+    def get_published(branch):
+        name = branch["name"]
+        if name not in published_cache:
+            published_cache[name] = _analyze_published(branch, evidence, get_pr(name), ancestry)
+        return published_cache[name]
+
+    def get_merged(branch):
+        name = branch["name"]
+        if name not in merged_cache:
+            merged_cache[name] = _analyze_merged(branch, evidence, get_pr(name), ancestry)
+        return merged_cache[name]
+
+    worktree_items = []
+    worktree_by_path = {}
+    eligible_worktree_paths = set()
+    worktrees_by_branch = {}
+    for wt in local["worktrees"]:
+        if wt.get("branch"):
+            worktrees_by_branch.setdefault(wt["branch"], []).append(wt)
+
+    for wt in local["worktrees"]:
+        path = wt["path"]
+        branch_name = wt.get("branch")
+        branch = branches_by_name.get(branch_name) if branch_name else None
+        reasons = list(baseline)
+        details = {}
+        eligible_reasons = []
+        published = None
+        merged = None
+        pr_info = get_pr(branch_name) if branch_name else get_pr("")
+        in_use = path in in_use_worktrees
+
+        if wt.get("is_main"):
+            reasons.append("main-worktree")
+        if wt.get("is_current"):
+            reasons.append("current-worktree")
+        if wt.get("bare"):
+            reasons.append("bare-worktree")
+        if wt.get("prunable") and not wt.get("accessible"):
+            reasons.append("prunable-worktree")
+        if not wt.get("accessible"):
+            reasons.append("inaccessible-worktree")
+        if wt.get("locked"):
+            reasons.append("locked-worktree")
+            if wt.get("lock_reason"):
+                details["lock_reason"] = wt["lock_reason"]
+        if wt.get("detached") or not branch_name:
+            reasons.append("detached-worktree")
+        if branch is None and branch_name:
+            reasons.append("unknown-branch")
+        if wt.get("head_mismatch"):
+            reasons.append("worktree-head-mismatch")
+        if branch_name:
+            protection = _is_protected(branch_name, evidence, main_branch)
+            if protection:
+                reasons.append(protection)
+        if wt.get("in_progress"):
+            reasons.append("git-operation-in-progress")
+            details["in_progress"] = wt["in_progress"]
+        if not wt.get("submodule_status_ok", True):
+            reasons.append("submodule-status-unavailable")
+        elif wt.get("submodules"):
+            reasons.append("submodules-present")
+            details["submodules"] = wt["submodules"][:20]
+        if not wt.get("status_ok"):
+            reasons.append("worktree-status-unavailable")
+            if wt.get("status_error"):
+                details["status_error"] = wt["status_error"]
+        else:
+            status = wt["status"]
+            if status["conflicted"]:
+                reasons.append("conflicted-changes")
+                details["conflicted"] = status["conflicted"]
+            if status["staged"]:
+                reasons.append("staged-changes")
+                details["staged"] = status["staged"]
+            if status["unstaged"]:
+                reasons.append("unstaged-changes")
+                details["unstaged"] = status["unstaged"]
+            if status["untracked"]:
+                reasons.append("untracked-files")
+                details["untracked"] = status["untracked"]
+            if status["ignored"]:
+                reasons.append("ignored-files")
+                details["ignored"] = status["ignored"]
+                details["ignored_remediation"] = (
+                    "Remediation: review generated/ignored files and remove or relocate "
+                    "them explicitly before cleanup; this command never cleans ignored "
+                    "artifacts."
+                )
+        if in_use:
+            reasons.append("active-session")
+        if branch_name and branch_name in in_use_branches:
+            reasons.append("active-session-branch")
+        if pr_info.get("block_reasons"):
+            reasons.extend(pr_info["block_reasons"])
+            if pr_info.get("details"):
+                details["pr_errors"] = pr_info["details"].get("pr_errors", [])
+
+        if not baseline and branch is not None:
+            published = get_published(branch)
+            merged = get_merged(branch)
+            published_ok = published.get("proof") is not None
+            merged_ok = merged.get("proof") is not None
+            if not published_ok and published.get("details"):
+                details["published"] = published["details"]
+            if not merged_ok and merged.get("details"):
+                details["merged"] = merged["details"]
+            if published_ok:
+                eligible_reasons.append("verified-pushed")
+                if published["proof"].get("remote_tip") == published["proof"].get("local_tip"):
+                    eligible_reasons.append("remote-exact-tip")
+                else:
+                    eligible_reasons.append("remote-contains-tip")
+            if merged_ok:
+                eligible_reasons.append(
+                    "verified-merged" if merged["proof"]["kind"] == "ancestry"
+                    else "verified-merged-pr"
+                )
+            if not published_ok and not merged_ok:
+                reasons.extend(published.get("reasons", []))
+                reasons.extend(merged.get("reasons", []))
+                reasons.append("not-published-or-merged")
+                if published.get("unpushed") or any(
+                    "unpushed" in reason for reason in published.get("reasons", [])
+                ):
+                    reasons.append("unpushed-commits")
+        elif branch is None and branch_name:
+            reasons.append("not-published-or-merged")
+
+        reasons = sorted(set(reasons))
+        eligible = not reasons and branch is not None
+        if eligible:
+            eligible_reasons = sorted(set(eligible_reasons + ["clean-worktree", "unused-confirmation-required"]))
+            item_reasons = eligible_reasons
+        else:
+            item_reasons = reasons
+
+        fingerprint_inputs = {
+            "kind": "worktree",
+            "path": path,
+            "branch": branch_name,
+            "head": wt.get("head"),
+            "repository": {
+                "identity": repository_identity,
+                "root": evidence["repository"]["root"],
+                "git_common_dir": evidence["repository"]["git_common_dir"],
+            },
+            "integration": {
+                "branch": integration.get("branch"),
+                "remote": integration.get("remote"),
+                "repository": integration.get("repository"),
+                "remote_tip": integration.get("remote_tip"),
+                "status": integration.get("status"),
+            },
+            "accessible": wt.get("accessible"),
+            "locked": wt.get("locked"),
+            "detached": wt.get("detached"),
+            "is_main": wt.get("is_main"),
+            "is_current": wt.get("is_current"),
+            "prunable": wt.get("prunable"),
+            "in_progress": wt.get("in_progress"),
+            "submodules": wt.get("submodules"),
+            "status_ok": wt.get("status_ok"),
+            "status": wt.get("status"),
+            "in_use": in_use,
+            "published": published.get("proof") if published else None,
+            "merged": merged.get("proof") if merged else None,
+            "branch_pr_block_reasons": pr_info.get("block_reasons"),
+            "active": {
+                "open_head": bool(pr_info.get("open_heads")),
+                "open_base": bool(pr_info.get("open_bases")),
+                "stack": bool(branch_name and branch_name in active_stacks),
+                "branch_session": bool(branch_name and branch_name in in_use_branches),
+            },
+            "protected": _is_protected(branch_name, evidence, main_branch) if branch_name else None,
+        }
+        item = {
+            "path": path,
+            "listed_path": wt.get("listed_path"),
+            "branch": branch_name,
+            "head": wt.get("head"),
+            "eligible": eligible,
+            "reasons": item_reasons,
+            "details": details,
+            "evidence": {
+                "published": published.get("proof") if published else None,
+                "merged": merged.get("proof") if merged else None,
+                "open_pr_heads": pr_info.get("open_heads", []),
+                "open_pr_bases": pr_info.get("open_bases", []),
+                "active_stack_dependency": bool(branch_name and branch_name in active_stacks),
+            },
+            "requires_unused_confirmation": eligible,
+            "fingerprint": digest(fingerprint_inputs),
+        }
+        worktree_items.append(item)
+        worktree_by_path[path] = item
+        if eligible:
+            eligible_worktree_paths.add(path)
+
+    branch_items = []
+    for branch in sorted(local["branches"], key=lambda item: item["name"]):
+        name = branch["name"]
+        tip = branch["tip"]
+        pr_info = get_pr(name)
+        reasons = list(baseline)
+        details = {}
+        eligible_reasons = []
+        published = get_published(branch) if not baseline else {"proof": None, "reasons": []}
+        merged = get_merged(branch) if not baseline else {"proof": None, "reasons": []}
+        protection = _is_protected(name, evidence, main_branch)
+        if protection:
+            reasons.append(protection)
+        if not is_full_sha(tip):
+            reasons.append("invalid-branch-tip")
+        if name in in_use_branches:
+            reasons.append("active-session")
+        if pr_info.get("block_reasons"):
+            reasons.extend(pr_info["block_reasons"])
+            if pr_info.get("details"):
+                details["pr_errors"] = pr_info["details"].get("pr_errors", [])
+        if pr_info.get("open_heads"):
+            reasons.append("open-pr-head")
+        if pr_info.get("open_bases"):
+            reasons.append("open-pr-base")
+        if name in active_stacks:
+            reasons.append("active-stack-dependency")
+
+        required_worktrees = []
+        for wt in worktrees_by_branch.get(name, []):
+            wt_item = worktree_by_path.get(wt["path"])
+            if wt.get("is_main") or wt.get("is_current"):
+                reasons.append("checked-out-in-main-or-current-worktree")
+                continue
+            if wt_item is None or not wt_item["eligible"]:
+                reasons.append("checked-out-in-retained-worktree")
+                details.setdefault("retained_worktrees", []).append({
+                    "path": wt["path"],
+                    "reasons": wt_item["reasons"] if wt_item else ["unknown-worktree"],
+                })
+            else:
+                required_worktrees.append(wt["path"])
+
+        if not baseline and is_full_sha(tip):
+            if merged.get("proof") is None:
+                reasons.extend(merged.get("reasons", []))
+                if merged.get("details"):
+                    details["merged"] = merged["details"]
+                if published.get("proof") is not None:
+                    reasons.append("pushed-not-merged")
+                elif published.get("unpushed") or any(
+                    "unpushed" in reason for reason in published.get("reasons", [])
+                ):
+                    reasons.append("unpushed-commits")
+            else:
+                eligible_reasons.append(
+                    "verified-merged" if merged["proof"]["kind"] == "ancestry"
+                    else "verified-merged-pr"
+                )
+                eligible_reasons.append("safe-delete-only")
+
+        reasons = sorted(set(reasons))
+        eligible = not reasons and merged.get("proof") is not None
+        if eligible:
+            eligible_reasons = sorted(set(eligible_reasons + ["not-protected", "no-active-session"]))
+            if required_worktrees:
+                eligible_reasons.append("requires-worktree-removal")
+                eligible_reasons = sorted(set(eligible_reasons))
+            item_reasons = eligible_reasons
+        else:
+            item_reasons = reasons
+
+        fingerprint_inputs = {
+            "kind": "branch",
+            "branch": name,
+            "tip": tip,
+            "repository": {
+                "identity": repository_identity,
+                "root": evidence["repository"]["root"],
+                "git_common_dir": evidence["repository"]["git_common_dir"],
+            },
+            "integration": {
+                "branch": integration.get("branch"),
+                "remote": integration.get("remote"),
+                "repository": integration.get("repository"),
+                "remote_tip": integration.get("remote_tip"),
+                "status": integration.get("status"),
+            },
+            "published": published.get("proof"),
+            "merged": merged.get("proof"),
+            "protected": protection,
+            "branch_pr_block_reasons": pr_info.get("block_reasons"),
+            "active": {
+                "open_head": bool(pr_info.get("open_heads")),
+                "open_base": bool(pr_info.get("open_bases")),
+                "stack": name in active_stacks,
+                "session": name in in_use_branches,
+            },
+        }
+        item = {
+            "branch": name,
+            "tip": tip,
+            "eligible": eligible,
+            "reasons": item_reasons,
+            "details": details,
+            "evidence": {
+                "published": published.get("proof"),
+                "merged": merged.get("proof"),
+                "upstream": branch.get("upstream"),
+                "upstream_gone": branch.get("upstream_gone"),
+                "open_pr_heads": pr_info.get("open_heads", []),
+                "open_pr_bases": pr_info.get("open_bases", []),
+                "active_stack_dependency": name in active_stacks,
+            },
+            "required_worktree_removals": sorted(required_worktrees),
+            "fingerprint": digest(fingerprint_inputs),
+        }
+        branch_items.append(item)
+
+    worktrees_eligible = [item for item in worktree_items if item["eligible"]]
+    worktrees_excluded = [item for item in worktree_items if not item["eligible"]]
+    branches_eligible = [item for item in branch_items if item["eligible"]]
+    branches_excluded = [item for item in branch_items if not item["eligible"]]
+
+    plan = {
+        "schema_version": SCHEMA_VERSION,
+        "repository": {
+            "identity": repository_identity,
+            "root": local["root"],
+            "git_common_dir": local["git_common_dir"],
+            "current_worktree": local["current_worktree"],
+            "main_worktree": local["main_worktree"],
+            "integration_branch": integration.get("branch"),
+            "integration_remote": integration.get("remote"),
+            "integration_repository": integration.get("repository"),
+            "integration_tip": integration.get("remote_tip"),
+            "integration_local_tip": integration.get("local_tip"),
+            "integration_local_matches_remote": integration.get("local_matches_remote"),
+        },
+        "evidence": {
+            "repository": {
+                "status": evidence["repository"]["status"],
+                "reason": evidence["repository"]["reason"],
+            },
+            "integration": {
+                "status": integration.get("status"),
+                "reason": integration.get("reason"),
+            },
+            "pr": {
+                "status": evidence["pr_evidence"]["status"],
+                "reason": evidence["pr_evidence"].get("reason"),
+            },
+            "stack": {
+                "status": evidence["stack_evidence"]["status"],
+                "reason": evidence["stack_evidence"].get("reason"),
+            },
+            "global_block_reasons": baseline,
+        },
+        "worktrees": {
+            "eligible": worktrees_eligible,
+            "excluded": worktrees_excluded,
+        },
+        "branches": {
+            "eligible": branches_eligible,
+            "excluded": branches_excluded,
+        },
+        "prune": evidence.get("prune", {
+            "worktree_metadata": [], "remote_tracking_refs": [],
+        }),
+        "confirmations_required": {
+            "plan_digest": None,
+            "unused_worktrees": sorted(eligible_worktree_paths),
+        },
+    }
+    plan_digest = digest(plan)
+    plan["plan_digest"] = plan_digest
+    plan["confirmations_required"]["plan_digest"] = plan_digest
+    return plan
+
+
+def plan_repository(repo_path, external, protected_branches=None):
+    evidence = build_evidence(repo_path, external, protected_branches)
+    cache = {}
+    ancestry = _ancestry_checker(evidence["repository"]["root"], cache)
+    return evaluate(evidence, ancestry)
+
+
+def _format_item_reasons(item):
+    reasons = ", ".join(item.get("reasons", []))
+    details = item.get("details", {})
+    extra = []
+    for key in ("ignored", "untracked", "staged", "unstaged", "conflicted", "in_progress", "submodules"):
+        if details.get(key):
+            extra.append("%s: %s" % (key, ", ".join(str(v) for v in details[key])))
+    if details.get("ignored_remediation"):
+        extra.append("remediation: %s" % details["ignored_remediation"])
+    return reasons + ((" [" + "; ".join(extra) + "]") if extra else "")
+
+
+def format_plan(plan):
+    repo = plan["repository"]
+    lines = [
+        "Repository: %s" % (repo.get("identity") or "unverified"),
+        "Integration: %s -> %s @ %s (local %s)" % (
+            repo.get("integration_remote"),
+            repo.get("integration_branch"),
+            repo.get("integration_tip"),
+            repo.get("integration_local_tip"),
+        ),
+        "Evidence: repository=%s integration=%s pr=%s stack=%s" % (
+            plan["evidence"]["repository"]["status"],
+            plan["evidence"]["integration"]["status"],
+            plan["evidence"]["pr"]["status"],
+            plan["evidence"]["stack"]["status"],
+        ),
+    ]
+    if plan["evidence"].get("global_block_reasons"):
+        lines.append("Global blockers: %s" % ", ".join(plan["evidence"]["global_block_reasons"]))
+
+    lines.append("")
+    lines.append("Worktree removal plan (independent of branch deletion):")
+    if not plan["worktrees"]["eligible"]:
+        lines.append("  Eligible: none")
+    else:
+        lines.append("  Eligible (requires explicit unused confirmation):")
+        for item in plan["worktrees"]["eligible"]:
+            proof = item["evidence"].get("published") or item["evidence"].get("merged")
+            proof_text = (
+                "%s:%s" % (
+                    proof.get("kind"),
+                    proof.get("ref") or proof.get("merge_commit_sha")
+                    or proof.get("integration_tip"),
+                )
+                if proof else "none"
+            )
+            lines.append(
+                "    - %s [%s @ %s] reasons=%s evidence=%s fingerprint=%s" % (
+                    item["path"], item.get("branch"), item.get("head"),
+                    ", ".join(item["reasons"]), proof_text, item["fingerprint"][:12],
+                )
+            )
+    if not plan["worktrees"]["excluded"]:
+        lines.append("  Excluded: none")
+    else:
+        lines.append("  Excluded / retained:")
+        for item in plan["worktrees"]["excluded"]:
+            lines.append(
+                "    - %s [%s @ %s]: %s" % (
+                    item["path"], item.get("branch"), item.get("head"),
+                    _format_item_reasons(item),
+                )
+            )
+
+    lines.append("")
+    lines.append("Local branch cleanup plan (independent of worktree removal):")
+    if not plan["branches"]["eligible"]:
+        lines.append("  Eligible: none")
+    else:
+        lines.append("  Eligible (non-forced `git branch -d` only):")
+        for item in plan["branches"]["eligible"]:
+            proof = item["evidence"].get("merged") or {}
+            dep = item.get("required_worktree_removals") or []
+            lines.append(
+                "    - %s @ %s reasons=%s merged=%s%s fingerprint=%s" % (
+                    item["branch"], item["tip"], ", ".join(item["reasons"]),
+                    proof.get("kind"), (
+                        " after worktree removal: " + ", ".join(dep)
+                    ) if dep else "",
+                    item["fingerprint"][:12],
+                )
+            )
+    if not plan["branches"]["excluded"]:
+        lines.append("  Excluded: none")
+    else:
+        lines.append("  Excluded / retained:")
+        for item in plan["branches"]["excluded"]:
+            lines.append(
+                "    - %s @ %s: %s" % (
+                    item["branch"], item["tip"], _format_item_reasons(item),
+                )
+            )
+
+    prune = plan.get("prune", {})
+    lines.append("")
+    lines.append("Prune scope (metadata / remote-tracking refs):")
+    metadata = prune.get("worktree_metadata", [])
+    refs = prune.get("remote_tracking_refs", [])
+    if not metadata and not refs:
+        lines.append("  none")
+    for entry in metadata:
+        lines.append("  worktree metadata: %s" % canonical_json(entry))
+    for entry in refs:
+        lines.append("  remote-tracking ref: %s" % canonical_json(entry))
+
+    lines.append("")
+    lines.append("Plan digest: %s" % plan["plan_digest"])
+    lines.append("Confirm unused worktrees: %s" % canonical_json(
+        plan["confirmations_required"]["unused_worktrees"]
+    ))
+    lines.append("No mutation was performed. Explicit confirmation of this exact plan is required.")
+    return "\n".join(lines)
+
+
+def _recompute_plan_digest(plan):
+    copy = json.loads(json.dumps(plan))
+    stored = copy.pop("plan_digest", None)
+    confirmations = copy.get("confirmations_required")
+    if isinstance(confirmations, dict):
+        confirmations["plan_digest"] = None
+    recomputed = digest(copy)
+    if isinstance(confirmations, dict):
+        confirmations["plan_digest"] = stored
+    return recomputed
+
+
+class GitCleanupExecutor:
+    """Thin adapter for non-forced local Git cleanup mutations."""
+
+    def __init__(self, repo):
+        self.repo = repo
+
+    def remove_worktree(self, path):
+        return _run_git(self.repo, "worktree", "remove", "--", path, timeout=120)
+
+    def delete_branch(self, branch):
+        return _run_git(self.repo, "branch", "-d", "--", branch)
+
+
+def apply_plan(plan, *, confirm_plan, confirm_unused, repo_path, external_loader,
+               protected_branches=None, executor=None, only_worktree=None,
+               only_branch=None):
+    if not isinstance(plan, dict) or not isinstance(plan.get("plan_digest"), str):
+        raise EvidenceError("invalid plan")
+    stored_digest = plan["plan_digest"]
+    if _recompute_plan_digest(plan) != stored_digest:
+        raise EvidenceError("plan digest does not match plan content")
+    if confirm_plan != stored_digest:
+        raise EvidenceError("explicit confirmation of the exact plan digest is required")
+    eligible_worktrees = plan.get("worktrees", {}).get("eligible", [])
+    approved_unused = sorted({_real(item) for item in (confirm_unused or [])})
+    required_unused = sorted(_real(item["path"]) for item in eligible_worktrees)
+    if approved_unused != required_unused:
+        raise EvidenceError(
+            "confirmed unused worktrees must exactly match planned eligible worktrees"
+        )
+
+    planned_repo = plan.get("repository", {})
+    executor = executor or GitCleanupExecutor(planned_repo.get("root") or repo_path)
+    actions = []
+    warnings = []
+
+    def fresh_plan():
+        external = external_loader()
+        return plan_repository(repo_path, external, protected_branches)
+
+    def repo_matches(fresh):
+        fresh_repo = fresh.get("repository", {})
+        return all(
+            fresh_repo.get(key) == planned_repo.get(key)
+            for key in ("identity", "root", "git_common_dir")
+        )
+
+    selected_worktrees = None
+    if only_worktree:
+        selected_worktrees = {_real(path) for path in only_worktree}
+    selected_branches = set(only_branch) if only_branch else None
+
+    for approved in eligible_worktrees:
+        path = _real(approved["path"])
+        if selected_worktrees is not None and path not in selected_worktrees:
+            continue
+        try:
+            fresh = fresh_plan()
+        except (EvidenceError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            actions.append({
+                "kind": "worktree", "path": path, "status": "skipped",
+                "reason": "evidence-unavailable", "details": {"error": str(exc)},
+            })
+            continue
+        if not repo_matches(fresh):
+            actions.append({
+                "kind": "worktree", "path": path, "status": "skipped",
+                "reason": "repository-identity-changed",
+            })
+            continue
+        fresh_item = next(
+            (item for item in fresh["worktrees"]["eligible"] if _real(item["path"]) == path),
+            None,
+        )
+        if fresh_item is None or fresh_item["fingerprint"] != approved["fingerprint"]:
+            skipped_reasons = []
+            if fresh_item is not None:
+                skipped_reasons = fresh_item.get("reasons", [])
+            fresh_excluded = next(
+                (item for item in fresh["worktrees"]["excluded"] if _real(item["path"]) == path),
+                None,
+            )
+            if fresh_excluded:
+                skipped_reasons = fresh_excluded.get("reasons", [])
+            actions.append({
+                "kind": "worktree", "path": path, "status": "skipped",
+                "reason": "candidate-changed",
+                "details": {"reasons": skipped_reasons},
+            })
+            continue
+        result = executor.remove_worktree(approved["path"])
+        if result.returncode == 0:
+            actions.append({
+                "kind": "worktree", "path": path, "status": "removed",
+                "branch": approved.get("branch"), "head": approved.get("head"),
+            })
+        else:
+            actions.append({
+                "kind": "worktree", "path": path, "status": "retained",
+                "reason": "git-refused-worktree-remove",
+                "details": {
+                    "stderr": (result.stderr or result.stdout).strip(),
+                },
+            })
+
+    for approved in plan.get("branches", {}).get("eligible", []):
+        branch = approved["branch"]
+        if selected_branches is not None and branch not in selected_branches:
+            continue
+        try:
+            fresh = fresh_plan()
+        except (EvidenceError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            actions.append({
+                "kind": "branch", "branch": branch, "status": "skipped",
+                "reason": "evidence-unavailable", "details": {"error": str(exc)},
+            })
+            continue
+        if not repo_matches(fresh):
+            actions.append({
+                "kind": "branch", "branch": branch, "status": "skipped",
+                "reason": "repository-identity-changed",
+            })
+            continue
+        fresh_item = next(
+            (item for item in fresh["branches"]["eligible"] if item["branch"] == branch),
+            None,
+        )
+        if (
+            fresh_item is None
+            or fresh_item["fingerprint"] != approved["fingerprint"]
+            or fresh_item.get("required_worktree_removals")
+        ):
+            skipped_reasons = []
+            if fresh_item is not None:
+                skipped_reasons = fresh_item.get("reasons", [])
+                if fresh_item.get("required_worktree_removals"):
+                    skipped_reasons = sorted(set(
+                        skipped_reasons
+                        + ["checked-out-in-retained-worktree"]
+                    ))
+            fresh_excluded = next(
+                (item for item in fresh["branches"]["excluded"] if item["branch"] == branch),
+                None,
+            )
+            if fresh_excluded:
+                skipped_reasons = fresh_excluded.get("reasons", [])
+            actions.append({
+                "kind": "branch", "branch": branch, "status": "skipped",
+                "reason": "candidate-changed",
+                "details": {"reasons": skipped_reasons},
+            })
+            continue
+        result = executor.delete_branch(branch)
+        if result.returncode == 0:
+            actions.append({
+                "kind": "branch", "branch": branch, "status": "deleted",
+                "tip": approved.get("tip"),
+            })
+        else:
+            actions.append({
+                "kind": "branch", "branch": branch, "status": "retained",
+                "reason": "git-refused-safe-branch-delete",
+                "details": {
+                    "stderr": (result.stderr or result.stdout).strip(),
+                    "explanation": (
+                        "Normal non-forced git branch -d refused deletion (for example a "
+                        "squash/rebase-merged tip not ancestor of HEAD/upstream). The branch "
+                        "was retained; never substitute force deletion."
+                    ),
+                },
+            })
+
+    return {
+        "plan_digest": stored_digest,
+        "actions": actions,
+        "warnings": warnings,
+    }
+
+
+def format_apply_result(result):
+    lines = ["Plan digest: %s" % result["plan_digest"]]
+    if not result["actions"]:
+        lines.append("No actions executed.")
+    for action in result["actions"]:
+        target = action.get("path") or action.get("branch")
+        lines.append(
+            "%s %s [%s]%s" % (
+                action["kind"], target, action["status"],
+                (" reason=" + action["reason"]) if action.get("reason") else "",
+            )
+        )
+        if action.get("details"):
+            lines.append("  details: %s" % canonical_json(action["details"]))
+    return "\n".join(lines)
+
+
+EVIDENCE_SCHEMA = {
+    "repository": {
+        "identity": "verified GitHub owner/repo for the active repository",
+        "verified": "true only after checking the authoritative hosting API",
+        "stale": "true if the verified identity query is no longer current",
+    },
+    "remotes": {
+        "<git-remote-name>": {
+            "repository": "verified GitHub owner/repo served by this remote (fork-aware)",
+            "verified": "true after checking remote URL and hosting identity",
+            "stale": "false for a fresh query",
+        },
+    },
+    "integration": {
+        "branch": "authoritative integration/default branch name",
+        "remote": "remote serving the authoritative repository",
+        "remote_tip": "optional exact 40-char tip from the hosting API; must match ls-remote",
+    },
+    "protected_branches": ["exact names or glob patterns from repository policy"],
+    "pr_status": {
+        "status": "available | stale | unavailable",
+        "verified": True,
+        "stale": False,
+        "repository": "verified owner/repo",
+    },
+    "prs": [{
+        "number": 123,
+        "repository": "authoritative owner/repo",
+        "base_repository": "authoritative owner/repo",
+        "base_ref": "base branch name",
+        "head_repository": "verified head owner/repo (fork allowed)",
+        "head_ref": "head branch name",
+        "head_sha": "exact historical PR head commit SHA",
+        "state": "open | closed | merged (GitHub closed+merged is accepted)",
+        "merged": "true/false consistent with state and merged status",
+        "merge_commit_sha": "exact merged result SHA when merged, else null",
+        "verified": True,
+        "stale": False,
+    }],
+    "stack_status": {
+        "status": "available | stale | unavailable",
+        "verified": True,
+        "stale": False,
+        "repository": "verified owner/repo",
+    },
+    "stacks": [{
+        "id": "stack identifier",
+        "repository": "verified owner/repo",
+        "active": True,
+        "verified": True,
+        "stale": False,
+        "branches": ["branch names that are active stack heads or bases"],
+    }],
+    "in_use_worktrees": ["absolute paths confirmed in use by an active session/tooling"],
+    "in_use_branches": ["branch names in use by an active session/tooling"],
+    "prune": {
+        "worktree_metadata": ["approved safe entries from worktree prune dry-run"],
+        "remote_tracking_refs": ["approved safe entries from remote prune dry-run"],
+    },
+}
+
+
+def _load_json_file(path):
+    if path == "-":
+        return json.load(sys.stdin)
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    plan_cmd = sub.add_parser("plan", help="Collect evidence and print the separate plans")
+    plan_cmd.add_argument("--repo", default=".")
+    plan_cmd.add_argument("--external-evidence", required=True)
+    plan_cmd.add_argument("--protected-branch", action="append", default=[])
+    plan_cmd.add_argument("--format", choices=("text", "json"), default="text")
+    plan_cmd.add_argument("--output", help="write JSON plan to this path")
+
+    apply_cmd = sub.add_parser("apply", help="Revalidate and apply a confirmed exact plan")
+    apply_cmd.add_argument("--repo", default=None)
+    apply_cmd.add_argument("--plan", required=True)
+    apply_cmd.add_argument("--external-evidence", required=True)
+    apply_cmd.add_argument("--confirm-plan", required=True)
+    apply_cmd.add_argument("--confirm-unused", action="append", default=[])
+    apply_cmd.add_argument("--protected-branch", action="append", default=[])
+    apply_cmd.add_argument("--only-worktree", action="append", default=[])
+    apply_cmd.add_argument("--only-branch", action="append", default=[])
+    apply_cmd.add_argument("--format", choices=("text", "json"), default="text")
+
+    schema_cmd = sub.add_parser(
+        "evidence-schema", help="Print the external evidence JSON contract"
+    )
+    schema_cmd.add_argument("--format", choices=("json", "text"), default="json")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "evidence-schema":
+            if args.format == "json":
+                print(json.dumps(EVIDENCE_SCHEMA, indent=2, sort_keys=True))
+            else:
+                print(canonical_json(EVIDENCE_SCHEMA))
+            return 0
+        if args.command == "plan":
+            external = _load_json_file(args.external_evidence)
+            plan = plan_repository(args.repo, external, args.protected_branch)
+            if args.output:
+                Path(args.output).write_text(
+                    json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                )
+            if args.format == "json":
+                print(json.dumps(plan, indent=2, sort_keys=True))
+            else:
+                print(format_plan(plan))
+            return 0
+        plan = _load_json_file(args.plan)
+        if not isinstance(plan, dict):
+            raise EvidenceError("invalid plan file")
+        planned_root = plan.get("repository", {}).get("root")
+        if not planned_root and not args.repo:
+            raise EvidenceError("plan has no repository root; pass --repo")
+        selected_repo = args.repo or planned_root
+
+        def external_loader():
+            return _load_json_file(args.external_evidence)
+
+        result = apply_plan(
+            plan,
+            confirm_plan=args.confirm_plan,
+            confirm_unused=args.confirm_unused,
+            repo_path=selected_repo,
+            external_loader=external_loader,
+            protected_branches=args.protected_branch,
+            only_worktree=args.only_worktree or None,
+            only_branch=args.only_branch or None,
+        )
+        if args.format == "json":
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            print(format_apply_result(result))
+        return 0
+    except (
+        EvidenceError, OSError, ValueError, json.JSONDecodeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        print("cleanup_plan: %s" % exc, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

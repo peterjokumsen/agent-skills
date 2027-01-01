@@ -252,6 +252,26 @@ class ReleasePlanningTests(unittest.TestCase):
                             candidate, "opencode-commands/v1.0.0"),
         ])
 
+    def test_cleanup_helper_change_releases_only_opencode_bundle(self):
+        helper = "commands/opencode/cleanup_plan.py"
+        self.write(helper, "planner v1")
+        candidate = self.commit("fix(cleanup): add deterministic planner")
+        self.assertEqual(self.plan(), [
+            release.Release("opencode-commands", "opencode-commands/v1.0.0",
+                            candidate, None),
+        ])
+        tag = "opencode-commands/v1.0.0"
+        release.git("tag", tag)
+        published = {tag: "published"}
+        self.write(helper, "planner v2")
+        self.write("tests/test_cleanup_plan.py", "test")
+        self.write("README.md", "documentation")
+        candidate = self.commit("fix(cleanup): refine planner")
+        self.assertEqual(self.plan(published), [
+            release.Release("opencode-commands", "opencode-commands/v1.0.1",
+                            candidate, tag),
+        ])
+
     def test_removed_bundle_is_not_released(self):
         path = "commands/opencode/review.md"
         self.write(path, "initial")

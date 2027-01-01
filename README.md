@@ -66,7 +66,7 @@ cp -a skills/create-pr skills/monitor-pr skills/stack-pr skills/sonar-scan skill
 
 If either destination already exists, inspect it before copying to avoid overwriting a local skill. Do not install the same skill from multiple locations. See your agent's installation documentation for other clients.
 
-Requirements for GitHub CLI workflows: Git, authenticated `gh` (with `read:project` for reads or `project` for project updates), and Python 3.9+ for the bundled helper scripts. Repository-native tooling may have its own requirements.
+Requirements for GitHub CLI workflows: Git, authenticated `gh` (with `read:project` for reads or `project` for project updates), and Python 3.9+ for the bundled helper scripts, including the `/cleanup` planner's read-only PR/stack evidence queries. Repository-native tooling may have its own requirements.
 
 ## OpenCode commands
 
@@ -83,7 +83,7 @@ Optional [OpenCode custom commands](https://opencode.ai/docs/commands/) provide 
 | [/pr](commands/opencode/pr.md) | Publish scoped PRs via the companion skills. |
 | [/monitor](commands/opencode/monitor.md) | Observe PR or stack checks without remediation. |
 | [/implement](commands/opencode/implement.md) | Implement scoped work and publish PRs without merging. |
-| [/cleanup](commands/opencode/cleanup.md) | Preview and confirm safe removal of unused worktrees and merged local branches. |
+| [/cleanup](commands/opencode/cleanup.md) | Preview and confirm separate safe plans for unused worktrees and merged/integrated local branches. |
 | [/sonar](commands/opencode/sonar.md) | Run local Sonar preflight advisory validation through a pinned wrapper and canonical v1 contract; `--fix` enables bounded scoped remediation. |
 
 ### Install commands
@@ -106,7 +106,7 @@ For project-local installation instead, run the installer from the cloned agent-
 ./scripts/install-commands.sh --destination /absolute/path/to/project/.opencode/commands
 ```
 
-The installer copies every `commands/opencode/*.md` file into the destination and leaves unrelated files alone. Existing identical files are reported as up to date; differing same-name files are skipped with a nonzero exit unless you pass `--force` to overwrite them. Run `./scripts/install-commands.sh --help` for all options.
+The installer copies every command template and supporting helper script (`commands/opencode/*.md` and `commands/opencode/*.py`) into the destination and leaves unrelated files alone. Existing identical files are reported as up to date; differing same-name files are skipped with a nonzero exit unless you pass `--force` to overwrite them. Run `./scripts/install-commands.sh --help` for all options.
 
 <details>
 <summary>Manual copy fallback</summary>
@@ -114,7 +114,7 @@ The installer copies every `commands/opencode/*.md` file into the destination an
 ```sh
 destination="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/commands"
 mkdir -p "$destination"
-cp -i commands/opencode/*.md "$destination/"
+cp -i commands/opencode/*.md commands/opencode/*.py "$destination/"
 ```
 
 For project-local installation, set `destination` to `/absolute/path/to/project/.opencode/commands` instead.
@@ -125,7 +125,7 @@ With the manual fallback, review any overwrite prompts, including existing same-
 
 Run `/workflow` before implementing changes, or `/workflow apps/example` to focus the audit on a path. The report identifies applicable sources and precedence, an ordered runbook, evidence versus assumptions, conflicts and approval boundaries. It describes workflow commands without executing them; it cannot verify inaccessible instructions or predict future agent behavior.
 
-Run `/cleanup` to preview unused linked worktrees, merged local branches and stale Git metadata/remote-tracking refs. Confirm the exact plan before cleanup; current, protected, active, dirty and unverified candidates are retained. Squash/rebase merges without exact commit ancestry are skipped, and no remote branches are deleted.
+Run `/cleanup` to preview unused linked worktrees, mergeable local branches and stale Git metadata/remote-tracking refs as separate plans with clear eligibility/exclusion reasons. The deterministic `cleanup_plan.py` helper verifies repository/remote identity, exact remote refs and commit SHAs, GitHub PR status and stack/session dependencies. Clean, unused linked worktrees can be removed when their commits are fully pushed or verified merged/integrated, including squash/rebase PR merges; open PRs and active stacks retain their branches without retaining unused worktrees. Local branch deletion still uses only non-forced Git deletion, and pushed/closed-only branches are never treated as merged. Dirty worktrees, untracked/ignored/generated files, unpushed commits, current/main/protected/locked/detached/in-progress/submodule worktrees, active sessions and unverified candidates are retained with reasons (and ignored-file remediation). Confirm the exact plan and unused worktrees before cleanup; candidates are revalidated immediately before each mutation and changed candidates are skipped. No remote branches are deleted.
 
 Run `/sonar` for a read-only local Sonar preflight when the active repository provides a documented wrapper around the pinned shared `sonar-local` binary and its canonical v1 result contract. Results are advisory and never replace exact-head CI or Sonar checks. `/sonar --fix` explicitly allows bounded remediation of scoped findings; cloud upload requires explicit user authorization, a clean committed candidate, a safe isolated target and a developer-supplied environment token. Unsupported repositories or missing/unpinned/incompatible wrappers report fallback guidance such as IDE Connected Mode or manual verification rather than claiming a pass.
 

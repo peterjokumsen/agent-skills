@@ -17,6 +17,7 @@ Each skill and the OpenCode command bundle are independently versioned. Git tags
 
 - Tags use `opencode-commands/vMAJOR.MINOR.PATCH`. The initial bundle release is `opencode-commands/v1.0.0`; subsequent changes to the complete `commands/opencode/` tree receive patch bumps.
 - The bundle is separate from skills: command changes do not bump skill versions, and skill changes do not bump the bundle. Documentation and tests outside that tree do not trigger a release.
+- The bundle includes all command templates and supporting helper scripts under `commands/opencode/` (for example `cleanup_plan.py`); any change in that tree releases only `opencode-commands`, never a skill.
 - The same published-tag comparison, exact CI SHA, immutable tag, retry and stale-main safeguards apply. There is no legacy shared-version baseline for commands. An absent bundle is not released.
 - Install only the command directory from the tagged source archive; there is no separate uploaded ZIP or global latest release.
 
