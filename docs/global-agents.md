@@ -136,12 +136,12 @@ Resolve actionable findings before requesting human review.
   remains the visual dashboard. Use the installed `track-work` skill
   rather than duplicating project or handover logic.
 - Always identify the next action and who is responsible for it.
-- Respect field-level reconciliation: explicit plan values win; otherwise
-  preserve unspecified values and let the newer timestamp win between a
-  project field and the issue handover so stale project fields never
-  overwrite newer issue-only metadata and stale handovers never discard
-  newer intentional project edits. Fail closed on unresolved conflicts and
-  retry with an explicit value rather than guessing; unchanged
+- Respect field-level reconciliation: explicit validated plan values win;
+  match equal values, populate unambiguous missing sides and preserve
+  unspecified values. Never treat aggregate handover or project-item
+  timestamps as proof of an individual field's freshness; fail closed on
+  differing values with actionable conflict diagnostics and resolve with an
+  explicit value or agreeing records rather than guessing; unchanged
   reconciliation must remain write-free.
 - Re-read and validate current issue content immediately before body
   mutation. Fail closed on concurrent human or agent edits and malformed
