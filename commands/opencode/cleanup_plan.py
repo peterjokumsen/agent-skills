@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import errno
 import fnmatch
 import hashlib
 import json
@@ -59,8 +60,41 @@ ALLOWED_GIT_OPTIONS = {
     "--untracked-files=all", "--recursive", "--sparse", "--stage", "-v", "-e",
     "--bool", "--get", "--verify", "--absolute-git-dir",
     "--path-format=absolute", "--git-common-dir", "--show-toplevel",
-    "--is-ancestor", "--get-url", "-d", "--",
+    "--is-ancestor", "--get-url", "-d", "--force", "--",
 }
+SAFE_FILE_CATEGORIES = ("identical", "disposable_generated")
+REVIEW_FILE_CATEGORIES = ("unique", "modified", "deleted", "unknown")
+SOURCE_REASON = (
+    ("conflicted", "conflicted-changes"),
+    ("staged", "staged-changes"),
+    ("unstaged", "unstaged-changes"),
+    ("untracked", "untracked-files"),
+    ("ignored", "ignored-files"),
+)
+PRESERVATION_ACTIONS = {
+    "unique": (
+        "copy-or-backup",
+        "copy this unique file to the main worktree or back it up elsewhere",
+    ),
+    "modified": (
+        "merge-or-backup",
+        "review and merge this difference into the main worktree or back it up elsewhere",
+    ),
+    "deleted": (
+        "review-deletion",
+        "review the uncommitted deletion (the main worktree copy is not changed) before discarding",
+    ),
+    "unknown": (
+        "backup-or-review",
+        "inspect and back up any needed data before discarding; the planner could not verify safely",
+    ),
+}
+GENERATED_PATH_FORBIDDEN = set("*?[]{}")
+PYC_HEADER_MARKER = b"\r\n"
+DIRTY_REMOVAL_REFUSAL_RE = re.compile(
+    r"(contains modified or untracked files|working tree.*dirty|is dirty|use --force)",
+    re.IGNORECASE,
+)
 EMPTY_PR_ANALYSIS = {
     "block_reasons": [],
     "details": {},
@@ -480,6 +514,429 @@ def _empty_status():
     }
 
 
+def _safe_relative_parts(rel_path):
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise EvidenceError("invalid relative path")
+    if rel_path.startswith("/") or rel_path.endswith("/"):
+        raise EvidenceError("invalid relative path")
+    parts = rel_path.split("/")
+    if any(not _valid_path_component(part) for part in parts):
+        raise EvidenceError("invalid relative path component")
+    return parts
+
+
+def _directory_flags():
+    return (
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+
+
+def _open_root_directory(root):
+    try:
+        return os.open(str(root), _directory_flags())
+    except OSError as exc:
+        raise EvidenceError("unable to inspect repository directory") from exc
+
+
+def _open_relative_directory(root, rel_path):
+    parts = _safe_relative_parts(rel_path)
+    descriptor = _open_root_directory(root)
+    try:
+        for part in parts:
+            try:
+                child = os.open(part, _directory_flags(), dir_fd=descriptor)
+            except OSError as exc:
+                raise EvidenceError("unable to inspect relative directory") from exc
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def _open_relative_parent(root, parts):
+    descriptor = _open_root_directory(root)
+    try:
+        for part in parts[:-1]:
+            try:
+                info = os.stat(part, dir_fd=descriptor, follow_symlinks=False)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    return descriptor, None, "missing"
+                return descriptor, None, "inaccessible"
+            if stat.S_ISLNK(info.st_mode):
+                return descriptor, None, "symlink-parent"
+            if not stat.S_ISDIR(info.st_mode):
+                return descriptor, None, "missing"
+            try:
+                child = os.open(part, _directory_flags(), dir_fd=descriptor)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return descriptor, None, "symlink-parent"
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                    return descriptor, None, "missing"
+                return descriptor, None, "inaccessible"
+            os.close(descriptor)
+            descriptor = child
+        return descriptor, parts[-1], None
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def _read_regular_fd(descriptor):
+    digest_hash = hashlib.sha256()
+    prefix = bytearray()
+    size = 0
+    while True:
+        chunk = os.read(descriptor, 65536)
+        if not chunk:
+            break
+        size += len(chunk)
+        if len(prefix) < 64:
+            prefix.extend(chunk[:64 - len(prefix)])
+        digest_hash.update(chunk)
+    return digest_hash.hexdigest(), bytes(prefix), size
+
+
+def _inspect_relative_entry(root, rel_path):
+    try:
+        parts = _safe_relative_parts(rel_path)
+    except EvidenceError:
+        return {"kind": "unsafe-path"}
+    try:
+        parent_fd, name, failure = _open_relative_parent(root, parts)
+    except EvidenceError:
+        return {"kind": "inaccessible"}
+    try:
+        if failure:
+            return {"kind": failure}
+        try:
+            info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return {"kind": "missing"}
+            return {"kind": "inaccessible"}
+        if stat.S_ISLNK(info.st_mode):
+            return {"kind": "symlink"}
+        if stat.S_ISDIR(info.st_mode):
+            return {"kind": "directory"}
+        if not stat.S_ISREG(info.st_mode):
+            return {"kind": "special"}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(name, flags, dir_fd=parent_fd)
+        except OSError:
+            return {"kind": "inaccessible"}
+        try:
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode):
+                return {"kind": "special"}
+            try:
+                digest_value, prefix, size = _read_regular_fd(descriptor)
+            except OSError:
+                return {"kind": "inaccessible"}
+        finally:
+            os.close(descriptor)
+        return {
+            "kind": "regular",
+            "executable": bool(opened.st_mode & 0o111),
+            "digest": digest_value,
+            "prefix": prefix,
+            "size": size,
+        }
+    finally:
+        os.close(parent_fd)
+
+
+def _mark_unknown(unknown, rel_path, reason, source):
+    existing = unknown.get(rel_path)
+    if existing is None:
+        unknown[rel_path] = {"reason": reason, "sources": {source}}
+    else:
+        existing["sources"].add(source)
+
+
+def _scan_ignored_directory(root, rel_dir, candidates, unknown):
+    try:
+        descriptor = _open_relative_directory(root, rel_dir)
+    except EvidenceError:
+        _mark_unknown(unknown, rel_dir, "directory-inaccessible", "ignored")
+        return
+    try:
+        _scan_directory_fd(descriptor, rel_dir, candidates, unknown)
+    finally:
+        os.close(descriptor)
+
+
+def _scan_directory_fd(descriptor, rel_prefix, candidates, unknown):
+    try:
+        names = sorted(os.listdir(descriptor))
+    except OSError:
+        _mark_unknown(unknown, rel_prefix, "directory-inaccessible", "ignored")
+        return
+    for name in names:
+        if not _valid_path_component(name):
+            _mark_unknown(
+                unknown, rel_prefix + "/" + str(name), "unsafe-path", "ignored"
+            )
+            continue
+        rel_path = rel_prefix + "/" + name
+        try:
+            info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        except OSError:
+            _mark_unknown(unknown, rel_path, "entry-inaccessible", "ignored")
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            _mark_unknown(unknown, rel_path, "symlink-not-followed", "ignored")
+        elif stat.S_ISDIR(info.st_mode):
+            try:
+                child = os.open(name, _directory_flags(), dir_fd=descriptor)
+            except OSError:
+                _mark_unknown(unknown, rel_path, "directory-inaccessible", "ignored")
+                continue
+            try:
+                _scan_directory_fd(child, rel_path, candidates, unknown)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(info.st_mode):
+            candidates.setdefault(rel_path, set()).add("ignored")
+        else:
+            _mark_unknown(unknown, rel_path, "special-file-not-inspected", "ignored")
+
+
+def _add_source_path(root, source, raw_path, candidates, unknown):
+    if raw_path.endswith("/") and source == "ignored":
+        rel_path = raw_path.rstrip("/")
+        try:
+            _safe_relative_parts(rel_path)
+        except EvidenceError:
+            _mark_unknown(unknown, rel_path or raw_path, "unsafe-path", source)
+            return
+        entry = _inspect_relative_entry(root, rel_path)
+        if entry["kind"] == "directory":
+            _scan_ignored_directory(root, rel_path, candidates, unknown)
+            return
+        if entry["kind"] == "regular":
+            candidates.setdefault(rel_path, set()).add(source)
+            return
+        if entry["kind"] == "missing":
+            return
+        _mark_unknown(unknown, rel_path, "%s-not-followed" % entry["kind"], source)
+        return
+    if raw_path.endswith("/"):
+        rel_path = raw_path.rstrip("/")
+        _mark_unknown(unknown, rel_path or raw_path, "directory-entry-not-expanded", source)
+        return
+    try:
+        _safe_relative_parts(raw_path)
+    except EvidenceError:
+        _mark_unknown(unknown, raw_path, "unsafe-path", source)
+        return
+    candidates.setdefault(raw_path, set()).add(source)
+
+
+def _is_python_bytecode_cache(rel_path, info):
+    parts = rel_path.split("/")
+    if len(parts) < 2 or parts[-2] != "__pycache__":
+        return False
+    filename = parts[-1]
+    if not filename.endswith((".pyc", ".pyo")):
+        return False
+    stem = filename[:-4]
+    if not stem or stem.startswith("."):
+        return False
+    if any(not (char.isalnum() or char in "._-") for char in stem):
+        return False
+    prefix = info.get("prefix", b"")
+    if len(prefix) < 16 or prefix[2:4] != PYC_HEADER_MARKER:
+        return False
+    magic = int.from_bytes(prefix[0:2], "little")
+    if not 3000 <= magic <= 9999:
+        return False
+    flags = int.from_bytes(prefix[4:8], "little")
+    if flags > 3:
+        return False
+    header_size = 16 if flags in (0, 1) else 24
+    return info.get("size", 0) >= header_size
+
+
+def _comparison_summary(local, main):
+    if local.get("kind") != "regular":
+        return None
+    if main is None:
+        return None
+    if main.get("kind") == "regular":
+        return {
+            "main_kind": "regular",
+            "identical": (
+                local.get("digest") == main.get("digest")
+                and local.get("executable") == main.get("executable")
+            ),
+        }
+    return {"main_kind": main.get("kind"), "identical": False}
+
+
+def _classify_local_file(worktree_path, main_path, rel_path, sources, generated):
+    local = _inspect_relative_entry(worktree_path, rel_path)
+    main = None
+    category = "unknown"
+    reason = "unclassified"
+    if local["kind"] == "regular":
+        if rel_path in generated:
+            category, reason = "disposable_generated", "configured-generated-artifact"
+        elif _is_python_bytecode_cache(rel_path, local):
+            category, reason = "disposable_generated", "python-bytecode-cache"
+        elif main_path is None:
+            category, reason = "unknown", "main-worktree-unavailable"
+        else:
+            main = _inspect_relative_entry(main_path, rel_path)
+            if main["kind"] == "missing":
+                category, reason = "unique", "absent-in-main-worktree"
+            elif main["kind"] != "regular":
+                category, reason = "unknown", "main-copy-%s" % main["kind"]
+            elif (
+                local.get("digest") == main.get("digest")
+                and local.get("executable") == main.get("executable")
+            ):
+                category, reason = "identical", "matches-main-worktree"
+            else:
+                category, reason = "modified", "differs-from-main-worktree"
+    elif local["kind"] == "missing":
+        tracked = bool(sources.intersection({"conflicted", "staged", "unstaged"}))
+        category = "deleted" if tracked else "unknown"
+        reason = "missing-from-worktree" if tracked else "missing-after-status"
+    else:
+        category = "unknown"
+        reason = "%s-not-followed" % local["kind"]
+        if local["kind"] == "inaccessible":
+            reason = "inaccessible-local-file"
+    record = {
+        "path": rel_path,
+        "category": category,
+        "reason": reason,
+        "sources": sorted(sources),
+        "fingerprint": None,
+    }
+    comparison = _comparison_summary(local, main)
+    if comparison is not None:
+        record["comparison"] = comparison
+    record["fingerprint"] = digest({
+        "path": rel_path,
+        "category": category,
+        "reason": reason,
+        "sources": record["sources"],
+        "local": {
+            key: local.get(key)
+            for key in ("kind", "executable", "digest", "size")
+        },
+        "main": {
+            key: main.get(key)
+            for key in ("kind", "executable", "digest", "size")
+        } if main is not None else None,
+    })
+    return record
+
+
+def _empty_local_files(status="unavailable", error=None):
+    return {
+        "status": status,
+        "error": error,
+        "files": [],
+        "summary": {
+            category: 0
+            for category in SAFE_FILE_CATEGORIES + REVIEW_FILE_CATEGORIES
+        },
+        "requires_review": False,
+        "safe_files": [],
+        "review_files": [],
+        "inventory_digest": None,
+    }
+
+
+def _summarize_local_files(records):
+    summary = {
+        category: 0
+        for category in SAFE_FILE_CATEGORIES + REVIEW_FILE_CATEGORIES
+    }
+    for record in records:
+        summary[record["category"]] = summary.get(record["category"], 0) + 1
+    safe_files = [
+        record["path"] for record in records
+        if record["category"] in SAFE_FILE_CATEGORIES
+    ]
+    review_files = [
+        record["path"] for record in records
+        if record["category"] not in SAFE_FILE_CATEGORIES
+    ]
+    return {
+        "status": "available",
+        "error": None,
+        "files": records,
+        "summary": summary,
+        "requires_review": bool(review_files),
+        "safe_files": safe_files,
+        "review_files": review_files,
+        "inventory_digest": digest(records),
+    }
+
+
+def _collect_local_file_inventory(worktree_path, main_path, status, generated):
+    if not isinstance(status, dict):
+        return _empty_local_files("unavailable", "worktree status unavailable")
+    candidates = {}
+    unknown = {}
+    for source, _reason in SOURCE_REASON:
+        for raw_path in status.get(source, []):
+            _add_source_path(worktree_path, source, raw_path, candidates, unknown)
+    records = []
+    for rel_path in sorted(candidates):
+        records.append(_classify_local_file(
+            worktree_path, main_path, rel_path, candidates[rel_path], generated,
+        ))
+    for rel_path in sorted(unknown):
+        info = unknown[rel_path]
+        record = {
+            "path": rel_path,
+            "category": "unknown",
+            "reason": info["reason"],
+            "sources": sorted(info["sources"]),
+            "fingerprint": digest({
+                "path": rel_path,
+                "category": "unknown",
+                "reason": info["reason"],
+                "sources": sorted(info["sources"]),
+            }),
+        }
+        records.append(record)
+    records.sort(key=lambda item: item["path"])
+    return _summarize_local_files(records)
+
+
+def _generated_artifacts_evidence(external):
+    raw = external.get("generated_artifacts", [])
+    if not isinstance(raw, list):
+        return set(), False
+    paths = set()
+    valid = True
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            valid = False
+            continue
+        if item.endswith("/") or any(char in GENERATED_PATH_FORBIDDEN for char in item):
+            valid = False
+            continue
+        try:
+            _safe_relative_parts(item)
+        except EvidenceError:
+            valid = False
+            continue
+        paths.add(item)
+    return paths, valid
+
+
 def _parse_ls_files_verbose(output):
     assume_unchanged = set()
     skip_worktree = set()
@@ -579,6 +1036,7 @@ def _empty_worktree_state():
         "sparse_checkout": False,
         "sparse_entries": [],
         "hidden_index_error": None,
+        "local_files": _empty_local_files(),
     }
 
 
@@ -652,6 +1110,9 @@ def _inaccessible_worktree_state(entry, path):
     state["prunable"] = entry.get("prunable", False) or not os.path.isdir(path)
     state["prunable_reason"] = entry.get("prunable_reason")
     state["hidden_index_status_ok"] = False
+    state["local_files"] = _empty_local_files(
+        "unavailable", "worktree is inaccessible"
+    )
     return state
 
 
@@ -703,6 +1164,7 @@ def _merge_worktree_state(entry, state):
         "submodule_status_ok", "submodule_error", "hidden_index_status_ok",
         "assume_unchanged", "skip_worktree", "sparse_index",
         "sparse_checkout", "sparse_entries", "hidden_index_error",
+        "local_files",
     ):
         entry[key] = state[key]
     if state["accessible"] and state["head"] and entry["head"] and state["head"] != entry["head"]:
@@ -803,7 +1265,7 @@ def _collect_common_dir(repo_path, root):
     return _real(common)
 
 
-def collect_local_git(repo_path):
+def collect_local_git(repo_path, generated_artifacts=None):
     root = _real(_git_ok(repo_path, "rev-parse", "--show-toplevel").strip())
     common = _collect_common_dir(repo_path, root)
     current_worktree = _real(_git_ok(repo_path, "rev-parse", "--show-toplevel").strip())
@@ -815,6 +1277,18 @@ def collect_local_git(repo_path):
         _build_worktree_entry(raw, index, current_worktree, main_path)
         for index, raw in enumerate(raw_worktrees)
     ]
+    generated = set(generated_artifacts or ())
+    for entry in worktrees:
+        if entry.get("is_main") or not entry.get("accessible"):
+            continue
+        if not entry.get("status_ok"):
+            entry["local_files"] = _empty_local_files(
+                "unavailable", entry.get("status_error")
+            )
+            continue
+        entry["local_files"] = _collect_local_file_inventory(
+            entry["path"], main_path, entry.get("status"), generated,
+        )
     return {
         "root": root,
         "git_common_dir": common,
@@ -1218,7 +1692,8 @@ def _prune_evidence(external):
 def build_evidence(repo_path, external, protected_branches=None):
     if not isinstance(external, dict):
         raise EvidenceError("external evidence must be a JSON object")
-    local = collect_local_git(repo_path)
+    generated_artifacts, generated_valid = _generated_artifacts_evidence(external)
+    local = collect_local_git(repo_path, generated_artifacts)
     repository = _repository_evidence(external)
     repo_status = repository["status"]
     repo_identity = repository["identity"]
@@ -1267,6 +1742,8 @@ def build_evidence(repo_path, external, protected_branches=None):
         "in_use_branches_valid": branches_valid,
         "protected_branches": patterns,
         "protected_branches_valid": patterns_valid,
+        "generated_artifacts": sorted(generated_artifacts),
+        "generated_artifacts_valid": generated_valid,
         "prune": _prune_evidence(external),
         "local": local,
     }
@@ -1734,6 +2211,13 @@ def _common_baseline(evidence):
     return sorted(set(reasons))
 
 
+def _worktree_baseline(evidence):
+    reasons = list(_common_baseline(evidence))
+    if not evidence.get("generated_artifacts_valid", True):
+        reasons.append("generated-artifacts-evidence-invalid")
+    return sorted(set(reasons))
+
+
 def _branch_baseline(evidence, pr_global, stack_global):
     reasons = list(_common_baseline(evidence))
     for key, label in (
@@ -1749,6 +2233,64 @@ def _branch_baseline(evidence, pr_global, stack_global):
     return sorted(set(reasons))
 
 
+def _local_eligibility_reasons(local_files):
+    categories = {
+        record.get("category") for record in local_files.get("files", [])
+    }
+    reasons = []
+    if "identical" in categories:
+        reasons.append("verified-identical-local-files")
+    if "disposable_generated" in categories:
+        reasons.append("disposable-generated-artifacts")
+    return reasons
+
+
+def _preservation_items(local_files):
+    items = []
+    for record in local_files.get("files", []):
+        category = record.get("category")
+        action = PRESERVATION_ACTIONS.get(category)
+        if not action:
+            continue
+        items.append({
+            "path": record["path"],
+            "category": category,
+            "recommendation": action[0],
+            "suggestion": action[1],
+        })
+    return items
+
+
+def _discard_block(item, classification):
+    if classification != "requires_review":
+        return {
+            "required": False,
+            "eligible": False,
+            "confirmation_digest": None,
+            "files": [],
+            "consequence": None,
+        }
+    review_records = [
+        record for record in item["local_files"].get("files", [])
+        if record.get("category") not in SAFE_FILE_CATEGORIES
+    ]
+    return {
+        "required": True,
+        "eligible": True,
+        "confirmation_digest": digest({
+            "kind": "discard-worktree",
+            "path": item["path"],
+            "worktree_fingerprint": item["fingerprint"],
+            "files": review_records,
+        }),
+        "files": [record["path"] for record in review_records],
+        "consequence": (
+            "force-removing this exact unused worktree permanently discards "
+            "the listed unique, modified, deleted or unknown local files"
+        ),
+    }
+
+
 class _Evaluation:
     def __init__(self, evidence, ancestry):
         self.evidence = evidence
@@ -1757,7 +2299,7 @@ class _Evaluation:
         self.repository_identity = evidence["repository"]["identity"]
         self.pr_analysis, pr_global = _analyze_prs(evidence)
         self.active_stacks, stack_global = _analyze_stacks(evidence)
-        self.worktree_baseline = _common_baseline(evidence)
+        self.worktree_baseline = _worktree_baseline(evidence)
         self.branch_baseline = _branch_baseline(evidence, pr_global, stack_global)
         self.branches_by_name = {item["name"]: item for item in self.local["branches"]}
         self.main_branch = next(
@@ -1805,7 +2347,8 @@ class _Evaluation:
         protection = self.protection(branch_name)
         self._add_location_reasons(wt, reasons, details)
         self._add_git_state_reasons(wt, branch_name, protection, reasons, details)
-        self._add_status_reasons(wt, reasons, details)
+        local_files = wt.get("local_files") or _empty_local_files()
+        review_reasons = self._add_status_reasons(wt, reasons, details, local_files)
         self._add_hidden_reasons(wt, reasons, details)
         in_use = path in self.in_use_worktrees
         if in_use:
@@ -1817,6 +2360,19 @@ class _Evaluation:
         )
         reasons = sorted(set(reasons))
         eligible = not reasons and branch is not None
+        if eligible:
+            eligible_reasons.extend(_local_eligibility_reasons(local_files))
+        if eligible:
+            classification = "safe_to_remove"
+        elif (
+            branch is not None
+            and local_files.get("requires_review")
+            and review_reasons
+            and set(reasons) <= set(review_reasons)
+        ):
+            classification = "requires_review"
+        else:
+            classification = "in_use"
         item_reasons = self._worktree_item_reasons(eligible, eligible_reasons, reasons)
         pr_info = self.pr(branch_name) if branch_name else EMPTY_PR_ANALYSIS
         item = {
@@ -1824,9 +2380,12 @@ class _Evaluation:
             "listed_path": wt.get("listed_path"),
             "branch": branch_name,
             "head": wt.get("head"),
+            "classification": classification,
             "eligible": eligible,
             "reasons": item_reasons,
             "details": details,
+            "local_files": local_files,
+            "preservation": _preservation_items(local_files),
             "evidence": {
                 "published": published.get("proof") if published else None,
                 "merged": merged.get("proof") if merged else None,
@@ -1836,11 +2395,12 @@ class _Evaluation:
                     branch_name and branch_name in self.active_stacks
                 ),
             },
-            "requires_unused_confirmation": eligible,
+            "requires_unused_confirmation": classification != "in_use",
         }
         item["fingerprint"] = digest(self._worktree_fingerprint(
             wt, item, protection, in_use, branch_name
         ))
+        item["discard"] = _discard_block(item, classification)
         return item
 
     def _worktree_proof(self, branch, branch_name, reasons, details):
@@ -1898,29 +2458,58 @@ class _Evaluation:
             reasons.append("submodules-present")
             details["submodules"] = wt["submodules"][:20]
 
-    def _add_status_reasons(self, wt, reasons, details):
+    def _add_status_reasons(self, wt, reasons, details, local_files):
         if not wt.get("status_ok"):
             reasons.append("worktree-status-unavailable")
             if wt.get("status_error"):
                 details["status_error"] = wt["status_error"]
-            return
+            return set()
         status = wt["status"]
-        for key, reason in (
-            ("conflicted", "conflicted-changes"),
-            ("staged", "staged-changes"),
-            ("unstaged", "unstaged-changes"),
-            ("untracked", "untracked-files"),
-            ("ignored", "ignored-files"),
-        ):
+        for key in ("conflicted", "staged", "unstaged", "untracked", "ignored"):
             if status[key]:
-                reasons.append(reason)
                 details[key] = status[key]
-        if status["ignored"]:
+        review_reasons = set()
+        if local_files.get("status") != "available":
+            reasons.append("worktree-local-files-unavailable")
+            if local_files.get("error"):
+                details["local_files_error"] = local_files["error"]
+            return set()
+        review_records = [
+            record for record in local_files.get("files", [])
+            if record.get("category") not in SAFE_FILE_CATEGORIES
+        ]
+        sources = set()
+        for record in review_records:
+            sources.update(record.get("sources", []))
+        for source, reason in SOURCE_REASON:
+            if source in sources:
+                reasons.append(reason)
+                review_reasons.add(reason)
+        if review_records and not review_reasons:
+            reasons.append("local-files-require-review")
+            review_reasons.add("local-files-require-review")
+        if review_records:
+            details["review_files"] = [
+                {
+                    "path": record["path"],
+                    "category": record["category"],
+                    "reason": record["reason"],
+                }
+                for record in review_records
+            ]
+            details["local_file_preservation"] = _preservation_items(local_files)
+        if status["ignored"] or any(
+            "ignored" in record.get("sources", [])
+            for record in local_files.get("files", [])
+        ):
             details["ignored_remediation"] = (
-                "Remediation: review generated/ignored files and remove or relocate "
-                "them explicitly before cleanup; this command never cleans ignored "
-                "artifacts."
+                "Remediation: review local files against the main worktree; "
+                "identical files and recognized disposable generated artifacts "
+                "may be removed normally, while unique/modified/deleted/unknown "
+                "files require preservation (copy, merge or backup) or an "
+                "explicit candidate-specific discard override."
             )
+        return review_reasons
 
     def _add_hidden_reasons(self, wt, reasons, details):
         if not wt.get("hidden_index_status_ok", True):
@@ -1988,6 +2577,7 @@ class _Evaluation:
             "submodules": wt.get("submodules"),
             "status_ok": wt.get("status_ok"),
             "status": wt.get("status"),
+            "local_files": wt.get("local_files"),
             "hidden_index": {
                 "ok": wt.get("hidden_index_status_ok"),
                 "assume_unchanged": wt.get("assume_unchanged"),
@@ -2193,6 +2783,15 @@ def evaluate(evidence, ancestry):
             "unused_worktrees": sorted(
                 item["path"] for item in worktrees_eligible
             ),
+            "discard_worktrees": [
+                {
+                    "path": item["path"],
+                    "confirmation_digest": item["discard"]["confirmation_digest"],
+                }
+                for item in worktrees_excluded
+                if item.get("classification") == "requires_review"
+                and item.get("discard", {}).get("eligible")
+            ],
         },
     }
     plan_digest = digest(plan)
@@ -2263,31 +2862,94 @@ def _proof_text(proof):
     return "%s:%s" % (proof.get("kind"), target)
 
 
+def _format_local_file_records(local_files):
+    summary = local_files.get("summary") or {}
+    summary_text = ", ".join(
+        "%s=%s" % (category, summary.get(category, 0))
+        for category in SAFE_FILE_CATEGORIES + REVIEW_FILE_CATEGORIES
+        if summary.get(category)
+    ) or "none"
+    files = local_files.get("files") or []
+    details = ", ".join(
+        "%s:%s" % (record["path"], record["category"])
+        for record in files
+    )
+    if not details:
+        return summary_text
+    return "%s [%s]" % (summary_text, details)
+
+
+def _append_review_lines(lines, item):
+    local_files = item.get("local_files") or {}
+    for record in local_files.get("files", []):
+        if record.get("category") in SAFE_FILE_CATEGORIES:
+            continue
+        lines.append("        file %s: %s (%s)" % (
+            record["path"], record["category"], record["reason"],
+        ))
+    for suggestion in item.get("preservation", []):
+        lines.append("        preserve %s: %s - %s" % (
+            suggestion["path"], suggestion["recommendation"],
+            suggestion["suggestion"],
+        ))
+    discard = item.get("discard") or {}
+    if discard.get("eligible"):
+        lines.append("        discard confirmation: %s" % (
+            discard["confirmation_digest"]
+        ))
+        lines.append("        discard consequence: %s" % discard["consequence"])
+
+
 def _format_worktree_lines(plan):
     lines = ["", "Worktree removal plan (independent of branch deletion):"]
     eligible = plan["worktrees"]["eligible"]
     if not eligible:
         lines.append("  Eligible: none")
     else:
-        lines.append("  Eligible (requires explicit unused confirmation):")
+        lines.append("  Eligible / safe to remove (requires explicit unused confirmation):")
         for item in eligible:
             proof = item["evidence"].get("published") or item["evidence"].get("merged")
             lines.append(
-                "    - %s [%s @ %s] reasons=%s evidence=%s fingerprint=%s" % (
+                "    - %s [%s @ %s] classification=%s local_files=%s reasons=%s evidence=%s fingerprint=%s" % (
                     item["path"], item.get("branch"), item.get("head"),
+                    item.get("classification"),
+                    _format_local_file_records(item.get("local_files") or {}),
                     ", ".join(item["reasons"]), _proof_text(proof),
                     item["fingerprint"][:12],
                 )
             )
     excluded = plan["worktrees"]["excluded"]
-    if not excluded:
-        lines.append("  Excluded: none")
+    review = [
+        item for item in excluded
+        if item.get("classification") == "requires_review"
+    ]
+    unsafe = [
+        item for item in excluded
+        if item.get("classification") != "requires_review"
+    ]
+    if not review:
+        lines.append("  Requires review / discard decision: none")
     else:
-        lines.append("  Excluded / retained:")
-        for item in excluded:
+        lines.append("  Requires review / explicit discard decision:")
+        for item in review:
             lines.append(
-                "    - %s [%s @ %s]: %s" % (
+                "    - %s [%s @ %s] classification=requires_review local_files=%s reasons=%s fingerprint=%s" % (
                     item["path"], item.get("branch"), item.get("head"),
+                    _format_local_file_records(item.get("local_files") or {}),
+                    ", ".join(item["reasons"]), item["fingerprint"][:12],
+                )
+            )
+            _append_review_lines(lines, item)
+    if not unsafe:
+        lines.append("  Excluded / retained (in use or unsafe): none")
+    else:
+        lines.append("  Excluded / retained (in use or unsafe):")
+        for item in unsafe:
+            lines.append(
+                "    - %s [%s @ %s] classification=%s local_files=%s: %s" % (
+                    item["path"], item.get("branch"), item.get("head"),
+                    item.get("classification"),
+                    _format_local_file_records(item.get("local_files") or {}),
                     _format_item_reasons(item),
                 )
             )
@@ -2368,21 +3030,59 @@ def _recompute_plan_digest(plan):
 
 
 class GitCleanupExecutor:
-    """Thin adapter for non-forced local Git cleanup mutations."""
+    """Thin adapter for local Git cleanup mutations."""
 
     def __init__(self, repo):
         self.repo = repo
 
-    def remove_worktree(self, path):
+    def remove_worktree(self, path, force=False):
         _validate_worktree_path_operand(path)
-        return _run_git(self.repo, "worktree", "remove", "--", path, timeout=120)
+        args = ["worktree", "remove"]
+        if force:
+            args.append("--force")
+        args.extend(["--", path])
+        return _run_git(self.repo, *args, timeout=120)
 
     def delete_branch(self, branch):
         _validate_branch_name(branch)
         return _run_git(self.repo, "branch", "-d", "--", branch)
 
 
-def _validate_apply_confirmation(plan, confirm_plan, confirm_unused):
+def _normalize_discard_approvals(plan, confirm_discard):
+    if confirm_discard is None:
+        return {}
+    if not isinstance(confirm_discard, dict):
+        raise EvidenceError("discard confirmation must map paths to digests")
+    review_by_path = {
+        _real(item["path"]): item
+        for item in plan.get("worktrees", {}).get("excluded", [])
+        if item.get("classification") == "requires_review"
+        and item.get("discard", {}).get("eligible")
+    }
+    normalized = {}
+    for raw_path, raw_digest in confirm_discard.items():
+        if not isinstance(raw_path, str) or not isinstance(raw_digest, str):
+            raise EvidenceError("invalid discard confirmation")
+        _validate_control_free(raw_path, "discard path")
+        path = _real(raw_path)
+        if path in normalized:
+            raise EvidenceError("duplicate discard confirmation path")
+        item = review_by_path.get(path)
+        if item is None:
+            raise EvidenceError(
+                "discard confirmation does not match a reviewable worktree"
+            )
+        expected = item["discard"]["confirmation_digest"]
+        if raw_digest != expected:
+            raise EvidenceError(
+                "discard confirmation digest does not match exact reviewed differences"
+            )
+        normalized[path] = {"item": item, "digest": raw_digest}
+    return normalized
+
+
+def _validate_apply_confirmation(plan, confirm_plan, confirm_unused,
+                                 confirm_discard=None):
     if not isinstance(plan, dict) or not isinstance(plan.get("plan_digest"), str):
         raise EvidenceError("invalid plan")
     stored_digest = plan["plan_digest"]
@@ -2391,13 +3091,18 @@ def _validate_apply_confirmation(plan, confirm_plan, confirm_unused):
     if confirm_plan != stored_digest:
         raise EvidenceError("explicit confirmation of the exact plan digest is required")
     eligible_worktrees = plan.get("worktrees", {}).get("eligible", [])
+    discards = _normalize_discard_approvals(plan, confirm_discard)
     approved_unused = sorted({_real(item) for item in (confirm_unused or [])})
-    required_unused = sorted(_real(item["path"]) for item in eligible_worktrees)
+    required_unused = sorted(
+        {_real(item["path"]) for item in eligible_worktrees} | set(discards)
+    )
     if approved_unused != required_unused:
         raise EvidenceError(
             "confirmed unused worktrees must exactly match planned eligible worktrees"
         )
-    return eligible_worktrees
+    return eligible_worktrees, [
+        discards[path] for path in sorted(discards)
+    ]
 
 
 def _new_freshness_tracker():
@@ -2434,15 +3139,22 @@ def _load_fresh_plan(external_loader, repo_path, protected_branches, tracker):
     try:
         external = external_loader()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return None, "evidence-unavailable", {"error": str(exc)}
+        return None, "evidence-unavailable", {"error": str(exc)}, None
     rejection = _freshness_rejection(external, tracker, _utcnow())
     if rejection:
-        return None, rejection, None
+        return None, rejection, None, external
     try:
         fresh = plan_repository(repo_path, external, protected_branches)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return None, "evidence-unavailable", {"error": str(exc)}
-    return fresh, None, None
+        return None, "evidence-unavailable", {"error": str(exc)}, external
+    return fresh, None, None, external
+
+
+def _plan_from_external(repo_path, external, protected_branches):
+    try:
+        return plan_repository(repo_path, external, protected_branches), None
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return None, {"error": str(exc)}
 
 
 def _repo_matches(fresh, planned_repo):
@@ -2479,41 +3191,127 @@ def _skipped_action(kind, target_key, target, reason, details=None):
     return action
 
 
-def _apply_worktree_candidate(
-    approved, repo_path, external_loader, protected_branches,
-    planned_repo, executor, tracker,
-):
-    path = _real(approved["path"])
-    fresh, error, details = _load_fresh_plan(
-        external_loader, repo_path, protected_branches, tracker
+def _find_fresh_discard_candidate(fresh, path):
+    return next(
+        (
+            item for item in fresh["worktrees"]["excluded"]
+            if _real(item["path"]) == path
+            and item.get("classification") == "requires_review"
+            and item.get("discard", {}).get("eligible")
+        ),
+        None,
     )
-    if error:
-        return _skipped_action("worktree", "path", path, error, details), False
-    if not _repo_matches(fresh, planned_repo):
-        return _skipped_action(
-            "worktree", "path", path, "repository-identity-changed"
-        ), False
-    fresh_item = _find_fresh_worktree(fresh, path)
-    if fresh_item is None or fresh_item["fingerprint"] != approved["fingerprint"]:
-        reason = "candidate-changed"
-        details = {"reasons": []}
+
+
+def _candidate_changed_details(fresh, path, discard):
+    if discard:
+        item = _find_fresh_discard_candidate(fresh, path)
+    else:
+        item = _find_fresh_worktree(fresh, path)
+    reasons = []
+    if item is not None:
+        reasons = list(item.get("reasons", []))
+    else:
         excluded = next(
-            (item for item in fresh["worktrees"]["excluded"] if _real(item["path"]) == path),
+            (entry for entry in fresh["worktrees"]["excluded"]
+             if _real(entry["path"]) == path),
             None,
         )
         if excluded:
-            details["reasons"] = excluded.get("reasons", [])
-        return _skipped_action("worktree", "path", path, reason, details), False
+            reasons = excluded.get("reasons", [])
+    return {"reasons": reasons}
+
+
+def _candidate_allows_force(fresh_item, discard):
+    if discard:
+        return True
+    local_files = fresh_item.get("local_files") or {}
+    files = local_files.get("files") or []
+    return (
+        local_files.get("status") == "available"
+        and bool(files)
+        and all(
+            record.get("category") in SAFE_FILE_CATEGORIES
+            for record in files
+        )
+    )
+
+
+def _fresh_candidate(fresh, path, discard):
+    if discard:
+        return _find_fresh_discard_candidate(fresh, path)
+    return _find_fresh_worktree(fresh, path)
+
+
+def _matches_approval(fresh_item, approved, discard, discard_digest):
+    if fresh_item is None or fresh_item["fingerprint"] != approved["fingerprint"]:
+        return False
+    if not discard:
+        return True
+    planned_digest = approved.get("discard", {}).get("confirmation_digest")
+    fresh_digest = fresh_item.get("discard", {}).get("confirmation_digest")
+    return planned_digest == discard_digest and fresh_digest == discard_digest
+
+
+def _revalidated_force_candidate(context):
+    path = context["path"]
+    revalidated, revalidation_error = _plan_from_external(
+        context["repo_path"], context["external"],
+        context["protected_branches"],
+    )
+    if revalidated is None:
+        return None, _skipped_action(
+            "worktree", "path", path, "evidence-unavailable",
+            revalidation_error,
+        )
+    if not _repo_matches(revalidated, context["planned_repo"]):
+        return None, _skipped_action(
+            "worktree", "path", path, "repository-identity-changed"
+        )
+    fresh_item = _fresh_candidate(
+        revalidated, path, context["discard"]
+    )
+    if not _matches_approval(
+        fresh_item, context["approved"], context["discard"],
+        context["discard_digest"],
+    ):
+        return None, _skipped_action(
+            "worktree", "path", path, "candidate-changed",
+            _candidate_changed_details(revalidated, path, context["discard"]),
+        )
+    return fresh_item, None
+
+
+def _remove_worktree_once(context, fresh_item):
+    path = context["path"]
+    approved = context["approved"]
+    tracker = context["tracker"]
+    executor = context["executor"]
     result = executor.remove_worktree(fresh_item["path"])
     tracker["last_completed"] = _utcnow()
+    forced = False
+    if (
+        result.returncode != 0
+        and DIRTY_REMOVAL_REFUSAL_RE.search((result.stderr or result.stdout))
+        and _candidate_allows_force(fresh_item, context["discard"])
+    ):
+        refreshed, skipped = _revalidated_force_candidate(context)
+        if skipped is not None:
+            return skipped, False
+        result = executor.remove_worktree(refreshed["path"], force=True)
+        tracker["last_completed"] = _utcnow()
+        forced = True
     if result.returncode == 0:
-        return {
+        action = {
             "kind": "worktree",
             "path": path,
             "status": "removed",
             "branch": approved.get("branch"),
             "head": approved.get("head"),
-        }, True
+        }
+        if forced:
+            action["forced"] = True
+        return action, True
     return {
         "kind": "worktree",
         "path": path,
@@ -2523,12 +3321,47 @@ def _apply_worktree_candidate(
     }, True
 
 
+def _apply_worktree_candidate(
+    approved, repo_path, external_loader, protected_branches,
+    planned_repo, executor, tracker, *, discard=False, discard_digest=None,
+):
+    path = _real(approved["path"])
+    fresh, error, details, external = _load_fresh_plan(
+        external_loader, repo_path, protected_branches, tracker
+    )
+    if error:
+        return _skipped_action("worktree", "path", path, error, details), False
+    if not _repo_matches(fresh, planned_repo):
+        return _skipped_action(
+            "worktree", "path", path, "repository-identity-changed"
+        ), False
+    fresh_item = _fresh_candidate(fresh, path, discard)
+    if not _matches_approval(fresh_item, approved, discard, discard_digest):
+        return _skipped_action(
+            "worktree", "path", path, "candidate-changed",
+            _candidate_changed_details(fresh, path, discard),
+        ), False
+    context = {
+        "approved": approved,
+        "path": path,
+        "executor": executor,
+        "tracker": tracker,
+        "repo_path": repo_path,
+        "external": external,
+        "protected_branches": protected_branches,
+        "planned_repo": planned_repo,
+        "discard": discard,
+        "discard_digest": discard_digest,
+    }
+    return _remove_worktree_once(context, fresh_item)
+
+
 def _apply_branch_candidate(
     approved, repo_path, external_loader, protected_branches,
     planned_repo, executor, tracker,
 ):
     branch = approved["branch"]
-    fresh, error, details = _load_fresh_plan(
+    fresh, error, details, _external = _load_fresh_plan(
         external_loader, repo_path, protected_branches, tracker
     )
     if error:
@@ -2584,10 +3417,12 @@ def _apply_branch_candidate(
     }, True
 
 
-def apply_plan(plan, *, confirm_plan, confirm_unused, repo_path, external_loader,
-               protected_branches=None, executor=None, only_worktree=None,
-               only_branch=None):
-    eligible_worktrees = _validate_apply_confirmation(plan, confirm_plan, confirm_unused)
+def apply_plan(plan, *, confirm_plan, confirm_unused, confirm_discard=None,
+               repo_path, external_loader, protected_branches=None,
+               executor=None, only_worktree=None, only_branch=None):
+    eligible_worktrees, discard_candidates = _validate_apply_confirmation(
+        plan, confirm_plan, confirm_unused, confirm_discard
+    )
     planned_repo = plan.get("repository", {})
     executor = executor or GitCleanupExecutor(planned_repo.get("root") or repo_path)
     tracker = _new_freshness_tracker()
@@ -2601,6 +3436,17 @@ def apply_plan(plan, *, confirm_plan, confirm_unused, repo_path, external_loader
         action, _attempted = _apply_worktree_candidate(
             approved, repo_path, external_loader, protected_branches,
             planned_repo, executor, tracker,
+        )
+        actions.append(action)
+    for discard in discard_candidates:
+        approved = discard["item"]
+        path = _real(approved["path"])
+        if selected_worktrees is not None and path not in selected_worktrees:
+            continue
+        action, _attempted = _apply_worktree_candidate(
+            approved, repo_path, external_loader, protected_branches,
+            planned_repo, executor, tracker,
+            discard=True, discard_digest=discard["digest"],
         )
         actions.append(action)
     for approved in plan.get("branches", {}).get("eligible", []):
@@ -2693,6 +3539,9 @@ EVIDENCE_SCHEMA = {
     }],
     "in_use_worktrees": ["absolute paths confirmed in use by an active session/tooling"],
     "in_use_branches": ["branch names in use by an active session/tooling"],
+    "generated_artifacts": [
+        "optional exact repository-relative paths of known disposable generated files (no directories or globs)"
+    ],
     "prune": {
         "worktree_metadata": ["approved safe entries from worktree prune dry-run"],
         "remote_tracking_refs": ["approved safe entries from remote prune dry-run"],
@@ -2715,6 +3564,22 @@ def _plan_command(args, allowed_roots):
     return 0
 
 
+def _parse_discard_cli_approvals(values):
+    approvals = {}
+    for value in values or []:
+        if "=" not in value:
+            raise EvidenceError("--confirm-discard requires PATH=DIGEST")
+        raw_path, _separator, confirmation_digest = value.rpartition("=")
+        if not raw_path or not re.fullmatch(r"[0-9a-f]{64}", confirmation_digest):
+            raise EvidenceError("--confirm-discard requires PATH=DIGEST")
+        _validate_control_free(raw_path, "discard path")
+        path = _real(raw_path)
+        if path in approvals:
+            raise EvidenceError("duplicate --confirm-discard path")
+        approvals[path] = confirmation_digest
+    return approvals
+
+
 def _apply_command(args, allowed_roots):
     plan = _load_json_file(args.plan, allowed_roots)
     if not isinstance(plan, dict):
@@ -2731,6 +3596,7 @@ def _apply_command(args, allowed_roots):
         plan,
         confirm_plan=args.confirm_plan,
         confirm_unused=args.confirm_unused,
+        confirm_discard=_parse_discard_cli_approvals(args.confirm_discard),
         repo_path=selected_repo,
         external_loader=external_loader,
         protected_branches=args.protected_branch,
@@ -2759,6 +3625,11 @@ def main(argv=None):
     apply_cmd.add_argument("--external-evidence", required=True)
     apply_cmd.add_argument("--confirm-plan", required=True)
     apply_cmd.add_argument("--confirm-unused", action="append", default=[])
+    apply_cmd.add_argument(
+        "--confirm-discard", action="append", default=[],
+        metavar="PATH=DIGEST",
+        help="explicitly discard exact reviewed differences for one unused worktree",
+    )
     apply_cmd.add_argument("--protected-branch", action="append", default=[])
     apply_cmd.add_argument("--only-worktree", action="append", default=[])
     apply_cmd.add_argument("--only-branch", action="append", default=[])

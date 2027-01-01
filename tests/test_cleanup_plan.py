@@ -1111,6 +1111,549 @@ class CleanupPlannerTests(unittest.TestCase):
         self.assertTrue(path.exists())
 
 
+def python_bytecode_bytes(payload=b"\xe3\x00\x00\x00\x00\x00\x00\x00"):
+    return b"U\r\r\n" + (0).to_bytes(4, "little") * 2 + payload
+
+
+class CleanupLocalFilesTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = GitFixture(self)
+        self.f = self.fixture
+
+    def plan(self, external=None):
+        return cleanup.plan_repository(
+            self.f.work, external if external is not None else self.f.external()
+        )
+
+    def apply(self, plan, external_loader=None, *, confirm_unused=None,
+              confirm_discard=None, only_worktree=None):
+        if confirm_unused is None:
+            confirm_unused = [
+                item["path"] for item in plan["worktrees"]["eligible"]
+            ]
+        return cleanup.apply_plan(
+            plan,
+            confirm_plan=plan["plan_digest"],
+            confirm_unused=confirm_unused,
+            confirm_discard=confirm_discard,
+            repo_path=self.f.work,
+            external_loader=external_loader or (lambda: self.f.external()),
+            only_worktree=only_worktree,
+        )
+
+    def ignore_and_push(self, *patterns):
+        self.f.write(".gitignore", "".join(p + "\n" for p in patterns), self.f.work)
+        self.f.commit("ignore patterns", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+
+    def test_cache_only_and_identical_ignored_files_are_safe_to_remove(self):
+        self.f.write("base.txt", "base\n", self.f.work)
+        self.f.commit("add base", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+        self.ignore_and_push("__pycache__/", "ignored/")
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        cache = path / "__pycache__" / "module.cpython-312.pyc"
+        cache.parent.mkdir(parents=True)
+        cache.write_bytes(python_bytecode_bytes())
+        self.f.write("ignored/same.txt", "same\n", self.f.work)
+        self.f.write("ignored/same.txt", "same\n", path)
+
+        plan = self.plan()
+        item = find_worktree(plan, path, "eligible")
+        self.assertIsNotNone(item)
+        self.assertEqual(item["classification"], "safe_to_remove")
+        categories = {
+            record["path"]: record["category"]
+            for record in item["local_files"]["files"]
+        }
+        self.assertEqual(
+            categories["__pycache__/module.cpython-312.pyc"],
+            "disposable_generated",
+        )
+        self.assertEqual(categories["ignored/same.txt"], "identical")
+        self.assertFalse(item["local_files"]["requires_review"])
+        self.assertIn("verified-identical-local-files", item["reasons"])
+        self.assertIn("disposable-generated-artifacts", item["reasons"])
+        self.assertEqual(item["preservation"], [])
+
+        result = self.apply(plan)
+        action = next(
+            action for action in result["actions"]
+            if action.get("path") == os.path.realpath(str(path))
+        )
+        self.assertEqual(action["status"], "removed")
+        self.assertFalse(path.exists())
+        self.assertTrue((self.f.work / "ignored/same.txt").exists())
+
+    def test_identical_tracked_modification_uses_scoped_force_after_confirmation(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("README.md", "main version\n", self.f.work)
+        self.f.commit("main version", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+        self.f.write("README.md", "main version\n", path)
+        status = self.f.git("status", "--porcelain", cwd=path)
+        self.assertIn("M README.md", status)
+
+        plan = self.plan()
+        item = find_worktree(plan, path, "eligible")
+        self.assertEqual(item["classification"], "safe_to_remove")
+        self.assertEqual(
+            item["local_files"]["files"][0]["category"], "identical"
+        )
+        result = self.apply(plan)
+        action = next(
+            action for action in result["actions"]
+            if action.get("path") == os.path.realpath(str(path))
+        )
+        self.assertEqual(action["status"], "removed")
+        self.assertTrue(action.get("forced"))
+        self.assertFalse(path.exists())
+        self.assertEqual(
+            (self.f.work / "README.md").read_text(encoding="utf-8"),
+            "main version\n",
+        )
+        self.assertTrue(self.f.remote_tip("feature"))
+
+    def test_mixed_ignored_directory_and_fake_cache_require_review(self):
+        self.ignore_and_push("__pycache__/", "generated/")
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        (path / "__pycache__").mkdir()
+        (path / "__pycache__/fake.pyc").write_text("not bytecode\n", encoding="utf-8")
+        (path / "__pycache__/real.cpython-312.pyc").write_bytes(
+            python_bytecode_bytes()
+        )
+        self.f.write("generated/sub/secret.txt", "unique-secret-content\n", path)
+
+        plan = self.plan()
+        item = find_worktree(plan, path, "excluded")
+        self.assertEqual(item["classification"], "requires_review")
+        categories = {
+            record["path"]: record["category"]
+            for record in item["local_files"]["files"]
+        }
+        self.assertEqual(categories["__pycache__/fake.pyc"], "unique")
+        self.assertEqual(
+            categories["__pycache__/real.cpython-312.pyc"],
+            "disposable_generated",
+        )
+        self.assertEqual(categories["generated/sub/secret.txt"], "unique")
+        self.assertTrue(item["discard"]["eligible"])
+        self.assertTrue(item["discard"]["confirmation_digest"])
+        self.assertIn("ignored-files", item["reasons"])
+        self.assertNotIn("unique-secret-content", json.dumps(plan))
+        recommendations = {
+            entry["path"]: entry["recommendation"]
+            for entry in item["preservation"]
+        }
+        self.assertEqual(
+            recommendations["generated/sub/secret.txt"], "copy-or-backup"
+        )
+        self.assertIn("generated/", item["details"]["ignored"])
+        self.assertIn("remediation", item["details"]["ignored_remediation"].lower())
+
+    def test_executable_mode_and_main_type_differences_require_review(self):
+        self.ignore_and_push("ignored/")
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        main_script = self.f.write("ignored/script.sh", "echo hi\n", self.f.work)
+        work_script = self.f.write("ignored/script.sh", "echo hi\n", path)
+        os.chmod(main_script, 0o644)
+        os.chmod(work_script, 0o755)
+        outside = self.f.write("ignored/main-target.txt", "secret\n", self.f.work)
+        (self.f.work / "ignored/main-link.txt").symlink_to(outside)
+        self.f.write("ignored/main-link.txt", "secret\n", path)
+
+        plan = self.plan()
+        item = find_worktree(plan, path, "excluded")
+        self.assertEqual(item["classification"], "requires_review")
+        categories = {
+            record["path"]: record["category"]
+            for record in item["local_files"]["files"]
+        }
+        self.assertEqual(categories["ignored/script.sh"], "modified")
+        self.assertEqual(categories["ignored/main-link.txt"], "unknown")
+
+    def test_unique_modified_deleted_and_unknown_files_need_discard_override(self):
+        self.f.write("base.txt", "base\n", self.f.work)
+        self.f.commit("add base", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+        self.ignore_and_push("ignored/")
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("README.md", "locally modified\n", path)
+        (path / "base.txt").unlink()
+        self.f.write("feature.txt", "unique tracked change\n", path)
+        self.f.write("ignored/unique.bin", "ignored unique\n", path)
+        self.f.write("notes.txt", "untracked unique\n", path)
+        outside = self.f.base / "outside-secret.txt"
+        outside.write_text("outside secret content\n", encoding="utf-8")
+        (path / "link.txt").symlink_to(outside)
+
+        plan = self.plan()
+        item = find_worktree(plan, path, "excluded")
+        self.assertEqual(item["classification"], "requires_review")
+        categories = {
+            record["path"]: record["category"]
+            for record in item["local_files"]["files"]
+        }
+        self.assertEqual(categories["README.md"], "modified")
+        self.assertEqual(categories["base.txt"], "deleted")
+        self.assertEqual(categories["feature.txt"], "unique")
+        self.assertEqual(categories["ignored/unique.bin"], "unique")
+        self.assertEqual(categories["notes.txt"], "unique")
+        self.assertEqual(categories["link.txt"], "unknown")
+        self.assertNotIn("outside secret content", json.dumps(plan))
+        recommendations = {
+            entry["path"]: entry["recommendation"]
+            for entry in item["preservation"]
+        }
+        self.assertEqual(recommendations["README.md"], "merge-or-backup")
+        self.assertEqual(recommendations["base.txt"], "review-deletion")
+        self.assertEqual(recommendations["notes.txt"], "copy-or-backup")
+        self.assertEqual(recommendations["link.txt"], "backup-or-review")
+        self.assertIn(
+            "discard consequence",
+            cleanup.format_plan(plan).lower(),
+        )
+        self.assertIn("requires_review", cleanup.format_plan(plan))
+
+        no_discard = self.apply(plan)
+        self.assertFalse(
+            any(
+                action.get("path") == os.path.realpath(str(path))
+                and action["status"] == "removed"
+                for action in no_discard["actions"]
+            )
+        )
+        self.assertTrue(path.exists())
+
+        with self.assertRaisesRegex(cleanup.EvidenceError, "confirmed unused"):
+            self.apply(plan, confirm_unused=[str(path)])
+        with self.assertRaisesRegex(cleanup.EvidenceError, "discard confirmation digest"):
+            self.apply(
+                plan,
+                confirm_unused=[str(path)],
+                confirm_discard={os.path.realpath(str(path)): "0" * 64},
+            )
+        with self.assertRaisesRegex(cleanup.EvidenceError, "reviewable worktree"):
+            self.apply(
+                plan,
+                confirm_unused=[str(path)],
+                confirm_discard={os.path.realpath(str(path)) + "x": item["discard"]["confirmation_digest"]},
+            )
+        self.assertTrue(path.exists())
+
+        result = self.apply(
+            plan,
+            confirm_unused=[str(path)],
+            confirm_discard={
+                os.path.realpath(str(path)): item["discard"]["confirmation_digest"]
+            },
+        )
+        action = next(
+            action for action in result["actions"]
+            if action.get("path") == os.path.realpath(str(path))
+        )
+        self.assertEqual(action["status"], "removed")
+        self.assertTrue(action.get("forced"))
+        self.assertFalse(path.exists())
+        self.assertEqual(outside.read_text(encoding="utf-8"), "outside secret content\n")
+        self.assertTrue((self.f.work / "base.txt").exists())
+        self.assertEqual(self.f.branch_tip("feature"), self.f.remote_tip("feature"))
+
+    def test_discard_override_rejects_changes_after_approval(self):
+        self.ignore_and_push("ignored/")
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("notes.txt", "original unique\n", path)
+        plan = self.plan()
+        item = find_worktree(plan, path, "excluded")
+        digest_value = item["discard"]["confirmation_digest"]
+        self.f.write("notes.txt", "changed after plan\n", path)
+
+        result = self.apply(
+            plan,
+            confirm_unused=[str(path)],
+            confirm_discard={os.path.realpath(str(path)): digest_value},
+        )
+        action = next(
+            action for action in result["actions"]
+            if action.get("path") == os.path.realpath(str(path))
+        )
+        self.assertEqual(action["status"], "skipped")
+        self.assertEqual(action["reason"], "candidate-changed")
+        self.assertTrue(path.exists())
+        self.assertEqual(
+            (path / "notes.txt").read_text(encoding="utf-8"),
+            "changed after plan\n",
+        )
+
+    def test_safe_identical_file_change_after_plan_skips_removal(self):
+        self.ignore_and_push("ignored/")
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("ignored/same.txt", "same\n", self.f.work)
+        self.f.write("ignored/same.txt", "same\n", path)
+        plan = self.plan()
+        self.assertIsNotNone(find_worktree(plan, path, "eligible"))
+        self.f.write("ignored/same.txt", "different now\n", path)
+
+        result = self.apply(plan)
+        action = next(
+            action for action in result["actions"]
+            if action.get("path") == os.path.realpath(str(path))
+        )
+        self.assertEqual(action["status"], "skipped")
+        self.assertEqual(action["reason"], "candidate-changed")
+        self.assertTrue(path.exists())
+
+    def test_configured_generated_artifacts_are_exact_and_optional(self):
+        self.ignore_and_push("generated/")
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("generated/out.js", "bundle\n", path)
+        external = self.f.external(generated_artifacts=["generated/out.js"])
+        plan = self.plan(external)
+        item = find_worktree(plan, path, "eligible")
+        self.assertEqual(item["classification"], "safe_to_remove")
+        self.assertEqual(
+            item["local_files"]["files"][0]["category"], "disposable_generated"
+        )
+        self.assertEqual(
+            item["local_files"]["files"][0]["reason"],
+            "configured-generated-artifact",
+        )
+
+        self.f.write("generated/other.js", "unique build notes\n", path)
+        mixed = self.plan(external)
+        mixed_item = find_worktree(mixed, path, "excluded")
+        self.assertEqual(mixed_item["classification"], "requires_review")
+        categories = {
+            record["path"]: record["category"]
+            for record in mixed_item["local_files"]["files"]
+        }
+        self.assertEqual(categories["generated/out.js"], "disposable_generated")
+        self.assertEqual(categories["generated/other.js"], "unique")
+
+        for invalid in ("generated/*", "generated/", "../outside", "bad\\path"):
+            with self.subTest(configured=invalid):
+                invalid_plan = self.plan(
+                    self.f.external(generated_artifacts=[invalid])
+                )
+                invalid_item = find_worktree(invalid_plan, path, "excluded")
+                self.assertEqual(invalid_item["classification"], "in_use")
+                self.assertIn(
+                    "generated-artifacts-evidence-invalid",
+                    invalid_item["reasons"],
+                )
+
+    def test_active_session_and_unpublished_commits_cannot_be_discarded(self):
+        active_path, _ = self.f.add_clean_pushed_worktree("active")
+        self.f.write("notes.txt", "unique\n", active_path)
+        active_plan = self.plan(
+            self.f.external(in_use_worktrees=[str(active_path)])
+        )
+        active_item = find_worktree(active_plan, active_path, "excluded")
+        self.assertEqual(active_item["classification"], "in_use")
+        self.assertFalse(active_item["discard"]["eligible"])
+        with self.assertRaisesRegex(cleanup.EvidenceError, "reviewable worktree"):
+            self.apply(
+                active_plan,
+                confirm_unused=[str(active_path)],
+                confirm_discard={
+                    os.path.realpath(str(active_path)): "0" * 64
+                },
+            )
+        self.assertTrue(active_path.exists())
+
+        unpublished_path, _ = self.f.add_branch("unpublished")
+        self.f.write("notes.txt", "unique\n", unpublished_path)
+        unpublished_plan = self.plan()
+        unpublished_item = find_worktree(unpublished_plan, unpublished_path, "excluded")
+        self.assertEqual(unpublished_item["classification"], "in_use")
+        self.assertFalse(unpublished_item["discard"]["eligible"])
+        self.assertIn("unpushed-commits", unpublished_item["reasons"])
+        self.assertTrue(unpublished_path.exists())
+
+    def test_hidden_index_state_is_never_discardable(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("README.md", "hidden local edit\n", path)
+        self.f.git("update-index", "--assume-unchanged", "README.md", cwd=path)
+        plan = self.plan()
+        item = find_worktree(plan, path, "excluded")
+        self.assertEqual(item["classification"], "in_use")
+        self.assertFalse(item["discard"]["eligible"])
+        self.assertIn("assume-unchanged-files-present", item["reasons"])
+        self.assertTrue(path.exists())
+
+    def test_symlink_and_special_ignored_entries_are_not_followed(self):
+        self.ignore_and_push("ignored/")
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        outside = self.f.base / "secret-target.txt"
+        outside.write_text("do not read or disclose\n", encoding="utf-8")
+        (path / "ignored").mkdir()
+        (path / "ignored/link").symlink_to(outside)
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(path / "ignored/pipe")
+        plan = self.plan()
+        item = find_worktree(plan, path, "excluded")
+        self.assertEqual(item["classification"], "requires_review")
+        categories = {
+            record["path"]: record["category"]
+            for record in item["local_files"]["files"]
+        }
+        self.assertEqual(categories["ignored/link"], "unknown")
+        if hasattr(os, "mkfifo"):
+            self.assertEqual(categories["ignored/pipe"], "unknown")
+        serialized = json.dumps(plan)
+        self.assertNotIn("do not read or disclose", serialized)
+        self.assertNotIn(str(outside), serialized)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "do not read or disclose\n")
+
+    def test_discard_removes_only_selected_worktree_and_preserves_branch_rules(self):
+        first_path, _ = self.f.add_branch("first")
+        self.f.merge_main("first")
+        second_path, _ = self.f.add_branch("second")
+        self.f.merge_main("second")
+        third_path, _ = self.f.add_branch("third")
+        self.f.merge_main("third")
+        self.f.write("notes.txt", "first unique\n", first_path)
+        self.f.write("notes.txt", "second unique\n", second_path)
+        self.f.write("notes.txt", "third unique\n", third_path)
+        second_tip = self.f.branch_tip("second")
+
+        plan = self.plan()
+        first_item = find_worktree(plan, first_path, "excluded")
+        second_item = find_worktree(plan, second_path, "excluded")
+        third_item = find_worktree(plan, third_path, "excluded")
+        self.assertEqual(first_item["classification"], "requires_review")
+        self.assertEqual(find_branch(plan, "first", "excluded")["reasons"],
+                         ["checked-out-in-retained-worktree"])
+
+        result = self.apply(
+            plan,
+            confirm_unused=[str(second_path)],
+            confirm_discard={
+                os.path.realpath(str(second_path)): second_item["discard"]["confirmation_digest"]
+            },
+            only_worktree=[str(second_path)],
+        )
+        action = next(
+            action for action in result["actions"]
+            if action.get("path") == os.path.realpath(str(second_path))
+        )
+        self.assertEqual(action["status"], "removed")
+        self.assertTrue(first_path.exists())
+        self.assertFalse(second_path.exists())
+        self.assertTrue(third_path.exists())
+        self.assertTrue((self.f.work / "README.md").exists())
+        self.assertEqual(self.f.branch_tip("second"), second_tip)
+        self.assertIn("first", self.f.git("branch", "--list", cwd=self.f.work))
+        self.assertIn("third", self.f.git("branch", "--list", cwd=self.f.work))
+        self.assertIn("second", self.f.git("branch", "--list", cwd=self.f.work))
+        self.assertTrue(first_item["discard"]["confirmation_digest"])
+        self.assertTrue(third_item["discard"]["confirmation_digest"])
+
+        replan = self.plan()
+        merged_branch = find_branch(replan, "second", "eligible")
+        self.assertIn("verified-merged", merged_branch["reasons"])
+        replay = self.apply(replan, confirm_unused=[])
+        branch_action = next(
+            action for action in replay["actions"]
+            if action.get("branch") == "second"
+        )
+        self.assertEqual(branch_action["status"], "deleted")
+        self.assertNotIn("second", self.f.git("branch", "--list", cwd=self.f.work))
+
+    def test_cli_discard_confirmation_round_trip_and_validation(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("unique.txt", "unique\n", path)
+        evidence_file = self.f.base / "evidence.json"
+        plan_file = self.f.base / "plan.json"
+        evidence_file.write_text(json.dumps(self.f.external()), encoding="utf-8")
+        plan_result = subprocess.run(
+            [
+                "python3", str(PLANNER_PATH), "plan",
+                "--repo", str(self.f.work),
+                "--external-evidence", str(evidence_file),
+                "--output", str(plan_file),
+                "--format", "json",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(plan_result.returncode, 0, plan_result.stderr)
+        plan = json.loads(plan_result.stdout)
+        item = find_worktree(plan, path, "excluded")
+        digest_value = item["discard"]["confirmation_digest"]
+        bad_result = subprocess.run(
+            [
+                "python3", str(PLANNER_PATH), "apply",
+                "--repo", str(self.f.work),
+                "--plan", str(plan_file),
+                "--external-evidence", str(evidence_file),
+                "--confirm-plan", plan["plan_digest"],
+                "--confirm-unused", str(path),
+                "--confirm-discard", "missing-digest",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_result.returncode, 0)
+        self.assertIn("--confirm-discard", bad_result.stderr)
+        result = subprocess.run(
+            [
+                "python3", str(PLANNER_PATH), "apply",
+                "--repo", str(self.f.work),
+                "--plan", str(plan_file),
+                "--external-evidence", str(evidence_file),
+                "--confirm-plan", plan["plan_digest"],
+                "--confirm-unused", str(path),
+                "--confirm-discard", "%s=%s" % (path, digest_value),
+                "--format", "json",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        parsed = json.loads(result.stdout)
+        action = next(
+            action for action in parsed["actions"]
+            if action.get("path") == os.path.realpath(str(path))
+        )
+        self.assertEqual(action["status"], "removed")
+        self.assertFalse(path.exists())
+
+    def test_unexpected_git_refusal_is_not_forced(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("unique.txt", "unique\n", path)
+        plan = self.plan()
+        item = find_worktree(plan, path, "excluded")
+
+        class RefusingExecutor:
+            def __init__(self):
+                self.calls = []
+
+            def remove_worktree(self, target, force=False):
+                self.calls.append((target, force))
+
+                class Result:
+                    returncode = 1
+                    stdout = ""
+                    stderr = "fatal: cannot remove locked worktree"
+
+                return Result()
+
+        executor = RefusingExecutor()
+        result = cleanup.apply_plan(
+            plan,
+            confirm_plan=plan["plan_digest"],
+            confirm_unused=[str(path)],
+            confirm_discard={
+                os.path.realpath(str(path)): item["discard"]["confirmation_digest"]
+            },
+            repo_path=self.f.work,
+            external_loader=lambda: self.f.external(),
+            executor=executor,
+        )
+        self.assertEqual(len(executor.calls), 1)
+        self.assertFalse(executor.calls[0][1])
+        self.assertEqual(result["actions"][0]["status"], "retained")
+        self.assertTrue(path.exists())
+
+
 class CleanupHelperTests(unittest.TestCase):
     def test_repository_and_freshness_validation_helpers(self):
         self.assertTrue(cleanup.is_full_sha("A" * 40))
@@ -1223,6 +1766,154 @@ class CleanupHelperTests(unittest.TestCase):
         )
         self.assertEqual(parsed["upstream_ref"], "other")
         self.assertTrue(parsed["upstream_gone"])
+
+    def test_local_inventory_and_generated_helper_edge_cases(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        main = base / "main"
+        work = base / "work"
+        outside = base / "outside"
+        main.mkdir()
+        work.mkdir()
+        outside.mkdir()
+        (main / "same.txt").write_text("same\n", encoding="utf-8")
+        (work / "same.txt").write_text("same\n", encoding="utf-8")
+        (work / "sub").mkdir()
+        (work / "link").symlink_to(outside / "target")
+        (work / "linkdir").symlink_to(outside)
+        (outside / "target").write_text("secret\n", encoding="utf-8")
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(work / "fifo")
+
+        for invalid in ("", "/abs", "relative/", "a//b", "../x", "a\\b", "bad\x00x"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(cleanup.EvidenceError):
+                    cleanup._safe_relative_parts(invalid)
+        self.assertEqual(cleanup._safe_relative_parts("a/b.txt"), ["a", "b.txt"])
+        self.assertEqual(
+            cleanup._inspect_relative_entry(work, "same.txt")["kind"], "regular"
+        )
+        self.assertEqual(
+            cleanup._inspect_relative_entry(work, "sub")["kind"], "directory"
+        )
+        self.assertEqual(
+            cleanup._inspect_relative_entry(work, "link")["kind"], "symlink"
+        )
+        self.assertEqual(
+            cleanup._inspect_relative_entry(work, "linkdir/target")["kind"],
+            "symlink-parent",
+        )
+        self.assertEqual(
+            cleanup._inspect_relative_entry(work, "missing")["kind"], "missing"
+        )
+        self.assertEqual(
+            cleanup._inspect_relative_entry(work, "../x")["kind"], "unsafe-path"
+        )
+        if hasattr(os, "mkfifo"):
+            self.assertEqual(
+                cleanup._inspect_relative_entry(work, "fifo")["kind"], "special"
+            )
+
+        valid_pyc = python_bytecode_bytes()
+        self.assertTrue(cleanup._is_python_bytecode_cache(
+            "__pycache__/mod.cpython-312.pyc",
+            {"prefix": valid_pyc, "size": len(valid_pyc)},
+        ))
+        short_header = b"U\r\r\n" + (2).to_bytes(4, "little") + b"x" * 8
+        long_header = b"U\r\r\n" + (2).to_bytes(4, "little") + b"x" * 16
+        self.assertFalse(cleanup._is_python_bytecode_cache(
+            "__pycache__/mod.pyc", {"prefix": short_header, "size": len(short_header)}
+        ))
+        self.assertTrue(cleanup._is_python_bytecode_cache(
+            "__pycache__/mod.pyc", {"prefix": long_header, "size": len(long_header)}
+        ))
+        for rel_path, info in (
+            ("mod.pyc", {"prefix": valid_pyc, "size": len(valid_pyc)}),
+            ("__pycache__/mod.pyc", {"prefix": b"bad", "size": 3}),
+            ("__pycache__/mod.pyc", {
+                "prefix": b"U\r\r\n" + (9).to_bytes(4, "little") + b"x" * 8,
+                "size": 24,
+            }),
+            ("__pycache__/bad name.pyc", {"prefix": valid_pyc, "size": len(valid_pyc)}),
+            ("__pycache__/.pyc", {"prefix": valid_pyc, "size": len(valid_pyc)}),
+        ):
+            with self.subTest(rel_path=rel_path, info=info):
+                self.assertFalse(cleanup._is_python_bytecode_cache(rel_path, info))
+
+        paths, valid = cleanup._generated_artifacts_evidence(
+            {"generated_artifacts": ["generated/out.js"]}
+        )
+        self.assertEqual(paths, {"generated/out.js"})
+        self.assertTrue(valid)
+        for invalid in ("not-a-list", [1], ["../outside"], ["dir/"], ["*.pyc"], ["bad\\path"]):
+            with self.subTest(configured=invalid):
+                self.assertFalse(
+                    cleanup._generated_artifacts_evidence({"generated_artifacts": invalid})[1]
+                )
+
+        status = cleanup._empty_status()
+        status["untracked"] = ["missing-after-status.txt", "../escaped.txt", "dir/"]
+        status["ignored"] = ["same.txt"]
+        inventory = cleanup._collect_local_file_inventory(work, main, status, set())
+        self.assertTrue(inventory["requires_review"])
+        categories = {record["path"]: record["category"] for record in inventory["files"]}
+        self.assertEqual(categories["../escaped.txt"], "unknown")
+        self.assertEqual(categories["missing-after-status.txt"], "unknown")
+        self.assertEqual(categories["dir"], "unknown")
+        self.assertEqual(categories["same.txt"], "identical")
+        no_main = cleanup._collect_local_file_inventory(
+            work, None, {"untracked": ["same.txt"]}, set()
+        )
+        self.assertEqual(no_main["files"][0]["category"], "unknown")
+        self.assertEqual(no_main["files"][0]["reason"], "main-worktree-unavailable")
+        self.assertEqual(
+            cleanup._collect_local_file_inventory(work, main, None, set())["status"],
+            "unavailable",
+        )
+
+        approvals = cleanup._parse_discard_cli_approvals(
+            ["%s=%s" % (work, "a" * 64)]
+        )
+        self.assertEqual(approvals[os.path.realpath(str(work))], "a" * 64)
+        for bad in (["missing"], ["path=short"], ["=bad"], ["%s=%s" % (work, "A" * 64)]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(cleanup.EvidenceError):
+                    cleanup._parse_discard_cli_approvals(bad)
+        with self.assertRaises(cleanup.EvidenceError):
+            cleanup._parse_discard_cli_approvals([
+                "%s=%s" % (work, "a" * 64),
+                "%s=%s" % (work, "b" * 64),
+            ])
+
+    def test_discard_confirmation_helper_rejections(self):
+        through = "a" * 64
+        plan = {
+            "worktrees": {
+                "eligible": [],
+                "excluded": [{
+                    "path": "/tmp/review-worktree",
+                    "classification": "requires_review",
+                    "discard": {
+                        "eligible": True,
+                        "confirmation_digest": through,
+                    },
+                }],
+            },
+        }
+        self.assertEqual(cleanup._normalize_discard_approvals(plan, None), {})
+        with self.assertRaisesRegex(cleanup.EvidenceError, "map paths"):
+            cleanup._normalize_discard_approvals(plan, ["bad"])
+        with self.assertRaisesRegex(cleanup.EvidenceError, "invalid discard"):
+            cleanup._normalize_discard_approvals(plan, {1: through})
+        with self.assertRaisesRegex(cleanup.EvidenceError, "reviewable worktree"):
+            cleanup._normalize_discard_approvals(plan, {"/tmp/other": through})
+        with self.assertRaisesRegex(cleanup.EvidenceError, "exact reviewed"):
+            cleanup._normalize_discard_approvals(plan, {"/tmp/review-worktree": "b" * 64})
+        valid = cleanup._normalize_discard_approvals(
+            plan, {"/tmp/review-worktree": through}
+        )
+        self.assertIn("/tmp/review-worktree", valid)
 
     def test_normalization_error_paths(self):
         repo = "owner/repo"
