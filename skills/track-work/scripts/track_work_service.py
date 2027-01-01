@@ -1142,6 +1142,20 @@ def _plan_open_item(config: Config, project: Project, item: ProjectItem,
     }
 
 
+def _open_restore_result(
+    item: ProjectItem, project_errors: List[Dict[str, str]],
+    actions: List[str], dry_run: bool,
+) -> Dict[str, Any]:
+    if project_errors:
+        return _maintain_result(
+            item, "failed", "restore_error", errors=project_errors
+        )
+    return _maintain_result(
+        item, "would_restore" if dry_run else "restored",
+        "reopened_or_open_item", sub_actions=actions,
+    )
+
+
 def _open_item_results(
     item: ProjectItem, project_errors: List[Dict[str, str]],
     issue_errors: List[Dict[str, str]], applied_fields: List[str],
@@ -1156,15 +1170,9 @@ def _open_item_results(
             actions.append("unarchive")
         if needs_status_reset:
             actions.append("status_restore")
-        if project_errors:
-            results.append(_maintain_result(
-                item, "failed", "restore_error", errors=project_errors
-            ))
-        else:
-            results.append(_maintain_result(
-                item, "would_restore" if dry_run else "restored",
-                "reopened_or_open_item", sub_actions=actions,
-            ))
+        results.append(_open_restore_result(
+            item, project_errors, actions, dry_run
+        ))
     elif project_errors:
         results.append(_maintain_result(
             item, "failed", "project_error", errors=project_errors

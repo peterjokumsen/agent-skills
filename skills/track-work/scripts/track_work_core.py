@@ -371,7 +371,7 @@ def _validate_archive(value: Any) -> Dict[str, Any]:
     return result
 
 
-def _validate_schema_keys(data: Dict[str, Any], source: str) -> None:
+def _validate_schema_keys(data: Dict[str, Any]) -> None:
     if "version" not in data:
         unknown = sorted(set(data) - LEGACY_CONFIG_KEYS)
         if unknown:
@@ -416,7 +416,7 @@ def _validate_layer_entry(key: str, value: Any) -> Any:
 def _validate_layer(data: Any, source: str) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise TrackWorkError("config_invalid", f"Config must be a JSON object: {source}", 2)
-    _validate_schema_keys(data, source)
+    _validate_schema_keys(data)
     selectors = [key for key in SELECTOR_KEYS if key in data]
     if len(selectors) > 1:
         raise TrackWorkError("config_invalid", "Config must define at most one project selector", 2)
