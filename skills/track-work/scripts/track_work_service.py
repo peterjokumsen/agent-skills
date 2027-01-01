@@ -11,16 +11,22 @@ from track_work_core import (
     upsert_handover_body, validate_issue_publication,
 )
 
+STATUS_FIELD = "Status"
+PRIORITY_FIELD = "Priority"
+WAITING_FIELD = "Waiting on"
+NEXT_ACTION_FIELD = "Next action"
+NOT_RECORDED = "Not recorded"
+NONE_RECORDED = "None recorded"
 FIELD_KEYS = {
-    "status": ("Status", "SINGLE_SELECT"),
-    "priority": ("Priority", "SINGLE_SELECT"),
-    "waiting_on": ("Waiting on", "SINGLE_SELECT"),
-    "next_action": ("Next action", "TEXT"),
+    "status": (STATUS_FIELD, "SINGLE_SELECT"),
+    "priority": (PRIORITY_FIELD, "SINGLE_SELECT"),
+    "waiting_on": (WAITING_FIELD, "SINGLE_SELECT"),
+    "next_action": (NEXT_ACTION_FIELD, "TEXT"),
     "discussion": ("Discussion", "TEXT"),
 }
 PROJECT_VALUE_KEYS = {
-    "status": "Status", "priority": "Priority",
-    "waiting_on": "Waiting on", "next_action": "Next action",
+    "status": STATUS_FIELD, "priority": PRIORITY_FIELD,
+    "waiting_on": WAITING_FIELD, "next_action": NEXT_ACTION_FIELD,
     "discussion": "Discussion",
 }
 RECOVERABLE_KINDS = {"api_error", "timeout", "malformed_response"}
@@ -289,24 +295,24 @@ def _format_time(moment: datetime) -> str:
 
 def _handover_metadata(spec: ItemSpec, existing: Optional[Handover],
                        project_values: Dict[str, Optional[str]]) -> Dict[str, str]:
-    status = (spec.fields.get("status") or project_values.get("Status")
-              or (existing.status if existing else None) or "Not recorded")
-    next_action = (spec.fields.get("next_action") or project_values.get("Next action")
-                   or (existing.next_action if existing else None) or "Not recorded")
-    waiting = (spec.fields.get("waiting_on") or project_values.get("Waiting on")
-               or (existing.waiting_on if existing else None) or "Not recorded")
+    status = (spec.fields.get("status") or project_values.get(STATUS_FIELD)
+              or (existing.status if existing else None) or NOT_RECORDED)
+    next_action = (spec.fields.get("next_action") or project_values.get(NEXT_ACTION_FIELD)
+                   or (existing.next_action if existing else None) or NOT_RECORDED)
+    waiting = (spec.fields.get("waiting_on") or project_values.get(WAITING_FIELD)
+               or (existing.waiting_on if existing else None) or NOT_RECORDED)
     if spec.related is not None:
         related = format_related(spec.related)
     elif existing and existing.related:
         related = existing.related
     else:
-        related = "None recorded"
+        related = NONE_RECORDED
     if spec.blockers is not None:
-        blockers = one_line(spec.blockers) or "None recorded"
+        blockers = one_line(spec.blockers) or NONE_RECORDED
     elif existing and existing.blockers:
         blockers = existing.blockers
     else:
-        blockers = "None recorded"
+        blockers = NONE_RECORDED
     return {
         "status": one_line(status), "waiting_on": one_line(waiting),
         "next_action": one_line(next_action), "related": one_line(related),
@@ -418,7 +424,7 @@ def _refresh_issue_safely(client: Any, ref: str) -> Optional[IssueInfo]:
 
 
 def _apply_issue_sync(client: Any, config: Config, spec: ItemSpec,
-                      issue: IssueInfo, project_values: Dict[str, Optional[str]],
+                      project_values: Dict[str, Optional[str]],
                       now: datetime) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
     current = client.get_issue(spec.issue)
     _validate_issue_state(current, spec)
@@ -462,10 +468,10 @@ def _issue_sync(client: Any, config: Config, spec: ItemSpec, issue: IssueInfo,
     if dry_run:
         plan = _plan_issue_sync(issue, spec, project_values, config, now)
         return _dry_issue_outcome(plan), []
-    return _apply_issue_sync(client, config, spec, issue, project_values, now)
+    return _apply_issue_sync(client, config, spec, project_values, now)
 
 
-def _preflight(client: Any, project: Optional[Project], config: Config,
+def _preflight(project: Optional[Project], config: Config,
                specs: List[ItemSpec], issues: Dict[str, IssueInfo],
                now: datetime) -> None:
     for spec in specs:
@@ -594,7 +600,7 @@ def reconcile(client: Any, config: Config, specs: List[ItemSpec], project: Optio
         require_fields(project)
     issues = client.resolve_issues([spec.issue for spec in specs])
     moment = now or datetime.now(timezone.utc)
-    _preflight(client, project, config, specs, issues, moment)
+    _preflight(project, config, specs, issues, moment)
     results = [
         _reconcile_item(client, project, config, spec, issues[spec.issue.key],
                         dry_run, moment)
@@ -705,7 +711,7 @@ def _maintain_item(client: Any, config: Config, project: Project, item: ProjectI
                    now: datetime) -> Optional[List[Dict[str, Any]]]:
     state = (item.state or "").upper()
     if state == "OPEN":
-        return _maintain_open_item(client, config, project, item, dry_run, now)
+        return _maintain_open_item(client, project, item, dry_run, now)
     if state != "CLOSED" or item.archived:
         return []
     reason = (item.state_reason or "").upper()
@@ -798,7 +804,7 @@ def _unarchive_safely(client: Any, project: Project, item: ProjectItem) -> None:
             raise
 
 
-def _maintain_open_item(client: Any, config: Config, project: Project,
+def _maintain_open_item(client: Any, project: Project,
                         item: ProjectItem, dry_run: bool,
                         now: datetime) -> Optional[List[Dict[str, Any]]]:
     status = item.values.get("Status")
@@ -848,10 +854,10 @@ def _restore_issue_handover(client: Any, item: ProjectItem,
         return []
     metadata = {
         "status": "Backlog",
-        "next_action": existing.next_action or "Not recorded",
-        "waiting_on": existing.waiting_on or "Not recorded",
-        "related": existing.related or "None recorded",
-        "blockers": existing.blockers or "None recorded",
+        "next_action": existing.next_action or NOT_RECORDED,
+        "waiting_on": existing.waiting_on or NOT_RECORDED,
+        "related": existing.related or NONE_RECORDED,
+        "blockers": existing.blockers or NONE_RECORDED,
     }
     try:
         _validate_publication(issue, metadata)

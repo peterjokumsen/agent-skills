@@ -257,13 +257,10 @@ class GhClient:
         ]
 
     @staticmethod
-    def _parse_item(raw: Any) -> Optional[ProjectItem]:
-        if not isinstance(raw, dict):
-            return None
-        content = raw.get("content") if isinstance(raw.get("content"), dict) else {}
-        content_type = str(content.get("__typename") or raw.get("type") or "")
+    def _parse_item_values(raw: Any) -> Dict[str, Optional[str]]:
         values: Dict[str, Optional[str]] = {}
-        for node in (((raw.get("fieldValues") or {}).get("nodes")) or []):
+        nodes = raw.get("nodes") if isinstance(raw, dict) else None
+        for node in nodes or []:
             if not isinstance(node, dict):
                 continue
             field_node = node.get("field") if isinstance(node.get("field"), dict) else {}
@@ -275,6 +272,15 @@ class GhClient:
                 values[str(name)] = node.get("name")
             elif typename == "ProjectV2ItemFieldTextValue":
                 values[str(name)] = node.get("text")
+        return values
+
+    @classmethod
+    def _parse_item(cls, raw: Any) -> Optional[ProjectItem]:
+        if not isinstance(raw, dict):
+            return None
+        content = raw.get("content") if isinstance(raw.get("content"), dict) else {}
+        content_type = str(content.get("__typename") or raw.get("type") or "")
+        values = cls._parse_item_values(raw.get("fieldValues"))
         if content_type != "Issue" or not content.get("id"):
             return ProjectItem(
                 id=str(raw.get("id")), content_type=content_type, content_id=None,

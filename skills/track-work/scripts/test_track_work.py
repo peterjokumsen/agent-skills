@@ -312,13 +312,14 @@ class ConfigAndPathTests(unittest.TestCase):
                 {"owner": "owner", "project_number": True},
                 {"owner": "owner", "project": "T", "tracking_label": "bad\nlabel"},
             ]
+            env = test_env(root)
             for index, data in enumerate(cases):
                 path = root / f"{index}.json"
                 self.write_json(path, data)
                 args = {"config": str(path), "owner": None, "project": None,
                         "project_number": None, "project_url": None}
                 with self.assertRaises(TrackWorkError) as ctx:
-                    resolve_config(args, cwd=root, env=test_env(root))
+                    resolve_config(args, cwd=root, env=env)
                 self.assertEqual(ctx.exception.exit_code, 2)
 
     def test_trusted_path_validation_blocks_outside_and_symlinks(self):
@@ -329,21 +330,22 @@ class ConfigAndPathTests(unittest.TestCase):
             (inside / ".git").mkdir()
             outside = root / "outside.json"
             self.write_json(outside, {"owner": "owner", "project": "Outside"})
+            env = test_env(root)
             args = {"config": "../outside.json", "owner": None, "project": None,
                     "project_number": None, "project_url": None}
             with self.assertRaises(TrackWorkError) as ctx:
-                resolve_config(args, cwd=inside, env=test_env(root))
+                resolve_config(args, cwd=inside, env=env)
             self.assertEqual(ctx.exception.kind, "path_not_allowed")
             link = inside / "link.json"
             link.symlink_to(outside)
             args["config"] = "link.json"
             with self.assertRaises(TrackWorkError) as ctx:
-                resolve_config(args, cwd=inside, env=test_env(root))
+                resolve_config(args, cwd=inside, env=env)
             self.assertEqual(ctx.exception.kind, "path_not_allowed")
             valid = inside / "valid.json"
             self.write_json(valid, {"owner": "owner", "project": "Valid"})
             args["config"] = "valid.json"
-            config = resolve_config(args, cwd=inside, env=test_env(root))
+            config = resolve_config(args, cwd=inside, env=env)
             self.assertEqual(config.selector, "Valid")
 
     def test_plan_path_validation_and_plan_schema(self):
@@ -353,8 +355,9 @@ class ConfigAndPathTests(unittest.TestCase):
             inside.mkdir()
             outside = root / "plan.json"
             outside.write_text(json.dumps({"items": []}), encoding="utf-8")
+            roots = [inside.resolve()]
             with self.assertRaises(TrackWorkError) as ctx:
-                load_plan_file("../plan.json", [inside.resolve()], inside)
+                load_plan_file("../plan.json", roots, inside)
             self.assertEqual(ctx.exception.kind, "path_not_allowed")
             good = {"items": [{"issue": "owner/a#1", "status": "Backlog",
                                "related": ["#2", "owner/b#3"],
@@ -581,15 +584,18 @@ class ReconcileSyncTests(unittest.TestCase):
             self.client.issues[issue.ref] = issue
         self.project.items.append(ItemStub("archived-1", reopened, {"Status": "Done"},
                                            archived=True))
+        open_done = make_spec("owner/a#1", status="Done", waiting_on="Agent",
+                              next_action="Act")
+        not_planned_done = make_spec("owner/d#4", status="Done", waiting_on="Agent",
+                                     next_action="Act")
+        completed_review = make_spec("owner/c#3", status="Review", waiting_on="Agent",
+                                     next_action="Act")
         with self.assertRaises(TrackWorkError):
-            self.run_sync([make_spec("owner/a#1", status="Done", waiting_on="Agent",
-                                     next_action="Act")])
+            self.run_sync([open_done])
         with self.assertRaises(TrackWorkError):
-            self.run_sync([make_spec("owner/d#4", status="Done", waiting_on="Agent",
-                                     next_action="Act")])
+            self.run_sync([not_planned_done])
         with self.assertRaises(TrackWorkError):
-            self.run_sync([make_spec("owner/c#3", status="Review", waiting_on="Agent",
-                                     next_action="Act")])
+            self.run_sync([completed_review])
         report = self.run_sync([make_spec(
             "owner/e#5", status="In progress", waiting_on="Agent", next_action="Resume"
         )])
@@ -676,8 +682,9 @@ class ReconcileSyncTests(unittest.TestCase):
         self.assertTrue(dry["ok"])
         self.assertEqual(dry["results"][0]["sync_status"], "planned")
         self.assertEqual(self.client.add_calls, 0)
+        missing = make_spec("owner/missing#9", status="Backlog")
         with self.assertRaises(TrackWorkError) as ctx:
-            self.run_sync([make_spec("owner/missing#9", status="Backlog")])
+            self.run_sync([missing])
         self.assertEqual(ctx.exception.kind, "issue_not_found")
         self.assertEqual(self.client.add_calls, 0)
 
@@ -727,7 +734,7 @@ class MaintainTests(unittest.TestCase):
         self.assertEqual(self.project.items[3].values["Status"], "Done")
         self.assertEqual(self.project.items[4].values["Status"], "Done")
         self.assertEqual(self.project.items[6].values["Status"], "Backlog")
-        self.assertEqual(self.project.items[5].archived, False)
+        self.assertFalse(self.project.items[5].archived)
         self.assertEqual(self.client.issues["owner/repo#7"].state, "OPEN")
 
     def test_reopened_archived_item_restores_project_and_handover(self):
@@ -953,17 +960,19 @@ class CliAndGithubTests(unittest.TestCase):
     def test_cli_rejects_duplicate_or_invalid_update_input(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
+            duplicate_args = cli.build_parser().parse_args([
+                "update", "--issue", "owner/repo#1", "--issue", "owner/repo#1",
+                "--status", "Backlog",
+            ])
             with self.assertRaises(TrackWorkError) as ctx:
-                cli._cli_specs(cli.build_parser().parse_args([
-                    "update", "--issue", "owner/repo#1", "--issue", "owner/repo#1",
-                    "--status", "Backlog",
-                ]))
+                cli._cli_specs(duplicate_args)
             self.assertEqual(ctx.exception.kind, "validation_error")
+            bad_related_args = cli.build_parser().parse_args([
+                "update", "--issue", "owner/repo#1", "--related",
+                "https://chat.example/x",
+            ])
             with self.assertRaises(TrackWorkError) as ctx:
-                cli._cli_specs(cli.build_parser().parse_args([
-                    "update", "--issue", "owner/repo#1", "--related",
-                    "https://chat.example/x",
-                ]))
+                cli._cli_specs(bad_related_args)
             self.assertEqual(ctx.exception.kind, "validation_error")
 
 

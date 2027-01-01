@@ -43,10 +43,10 @@ RELATED_URL = re.compile(
 )
 URL_IN_TEXT = re.compile(r"https?://[^\s<>\"']+")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-HANDOVER_LINE = re.compile(r"^- \*\*(.+?):\*\* ?(.*)$")
+HANDOVER_LINE = re.compile(r"^- \*\*([^*]+):\*\* ?(.*)$")
 SENSITIVE_PATTERNS = (
-    re.compile(r"(?i)\bgh[pousr]_[A-Za-z0-9_]{10,}"),
-    re.compile(r"(?i)\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?i)\bgh[pousr]_\w{10,}"),
+    re.compile(r"(?i)\bgithub_pat_\w{20,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"(?i)\b(?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*\S+"),
@@ -551,24 +551,32 @@ def _check_links(name: str, text: str, public: bool) -> None:
 
 def _parse_plan_issue(raw: Dict[str, Any]) -> IssueRef:
     if "issue" in raw:
-        if "number" in raw:
-            raise TrackWorkError("invalid_plan", "Use issue or repo+number, not both", 2)
-        issue = raw["issue"]
-        repo = raw.get("repo")
-        if isinstance(issue, bool) or not isinstance(issue, (str, int)):
-            raise TrackWorkError("invalid_plan", "issue must be a reference string or number", 2)
-        if isinstance(issue, int):
-            if not isinstance(repo, str):
-                raise TrackWorkError("invalid_plan", "Integer issue requires repo", 2)
-            return parse_ref(str(issue), repo)
-        return parse_ref(issue, repo)
+        return _parse_plan_issue_field(raw)
     if "number" in raw and "repo" in raw:
-        repo = raw["repo"]
-        number = raw["number"]
-        if not isinstance(repo, str) or isinstance(number, bool) or not isinstance(number, int):
-            raise TrackWorkError("invalid_plan", "repo+number must be a string and integer", 2)
-        return parse_ref(str(number), repo)
+        return _parse_plan_repo_number(raw)
     raise TrackWorkError("invalid_plan", "Plan item requires an issue reference", 2)
+
+
+def _parse_plan_issue_field(raw: Dict[str, Any]) -> IssueRef:
+    if "number" in raw:
+        raise TrackWorkError("invalid_plan", "Use issue or repo+number, not both", 2)
+    issue = raw["issue"]
+    repo = raw.get("repo")
+    if isinstance(issue, bool) or not isinstance(issue, (str, int)):
+        raise TrackWorkError("invalid_plan", "issue must be a reference string or number", 2)
+    if isinstance(issue, int):
+        if not isinstance(repo, str):
+            raise TrackWorkError("invalid_plan", "Integer issue requires repo", 2)
+        return parse_ref(str(issue), repo)
+    return parse_ref(issue, repo)
+
+
+def _parse_plan_repo_number(raw: Dict[str, Any]) -> IssueRef:
+    repo = raw["repo"]
+    number = raw["number"]
+    if not isinstance(repo, str) or isinstance(number, bool) or not isinstance(number, int):
+        raise TrackWorkError("invalid_plan", "repo+number must be a string and integer", 2)
+    return parse_ref(str(number), repo)
 
 
 def _validate_optional_text(raw: Any, key: str, allow_empty: bool = False) -> str:
