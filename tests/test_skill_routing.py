@@ -161,6 +161,21 @@ class SkillRoutingTests(unittest.TestCase):
         ):
             self.assertIn(guard, combined)
 
+    def test_track_work_integration_is_optional_and_delegated(self):
+        create = read("skills/create-pr/SKILL.md")
+        create_ref = read("skills/create-pr/references/repository-workflows.md")
+        monitor = read("skills/monitor-pr/SKILL.md")
+        monitor_ref = read("skills/monitor-pr/references/repository-adapters.md")
+        for text in (create, create_ref, monitor, monitor_ref):
+            lower = text.lower()
+            self.assertIn("track-work", text)
+            self.assertIn("optional", lower)
+            self.assertIn("pending", lower)
+            self.assertIn("untrusted", lower)
+        self.assertIn("Do not duplicate project discovery", create)
+        self.assertIn("do not mark work done", monitor.lower())
+        self.assertIn("mark work done from check status", monitor_ref.lower())
+
     def test_skills_in_install_guidance(self):
         readme = read("README.md")
         for name in ("create-pr", "monitor-pr", "stack-pr", "sonar-scan", "track-work"):
