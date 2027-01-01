@@ -173,6 +173,7 @@ class SkillRoutingTests(unittest.TestCase):
             self.assertIn("optional", lower)
             self.assertIn("pending", lower)
             self.assertIn("untrusted", lower)
+            self.assertIn("configuration discovery", lower)
         self.assertIn("Do not duplicate project discovery", create)
         self.assertIn("do not mark work done", monitor.lower())
         self.assertIn("mark work done from check status", monitor_ref.lower())
