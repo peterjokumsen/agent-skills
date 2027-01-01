@@ -1,6 +1,6 @@
 interface:
   display_name: Track Work
-  short_description: Register and reconcile issue work in a GitHub Project
+  short_description: Register and reconcile issue work in a GitHub Project with optional private coordination
   default_prompt: Use $track-work to register the linked issue work and keep its
     project status, next action and blockers current.
   icon_small: assets/icon.svg

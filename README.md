@@ -156,7 +156,54 @@ python3 skills/track-work/scripts/track_work.py maintain --dry-run
 
 Each tracked issue receives a configurable tracking label (default `work-tracked`) and one clearly marked, agent-managed handover section with Status, Next action, Waiting on, Related issues and PRs, Outstanding findings or blockers, and Last meaningful update. Existing human-authored issue content is preserved and unchanged runs perform no writes. Issue metadata and mapped project fields are reconciled together; `--issue-only` authorizes issue updates when project access is unavailable, and partial failures are reported explicitly with safe retries. Public issues reject credentials, private conversation links and sensitive data in handover fields.
 
-Updates are idempotent, preserve unspecified fields and existing items, support multiple repositories and never close issues. Field-level reconciliation prefers explicit validated values, matches equal values, fills unambiguous missing sides and fails closed with actionable diagnostics on differing values instead of trusting aggregate timestamps; issue-body writes re-read and validate current content immediately before mutation, fail closed on concurrent edits or malformed markers, and document the remaining non-atomic read-before-write window. `maintain` applies the configured lifecycle statuses and archive policy, corrects closed-not-planned items mistakenly marked done, keeps mapped project fields and handovers synchronized (including already archived items and stale handovers after native automation), retries failed handover updates on later runs, and restores reopened/open archived items to active tracking. Built-in project workflow settings are UI-managed where APIs do not support them; disable broad closure-driven completion automation or use agent-driven maintenance when native automation is insufficient. See `skills/track-work/references/configuration.md`, `skills/track-work/references/issue-handover.md` and `skills/track-work/references/automation.md`.
+Updates are idempotent, preserve unspecified fields and existing items, support multiple repositories and never close issues. Field-level reconciliation prefers explicit validated values, matches equal values, fills unambiguous missing sides and fails closed with actionable diagnostics on differing values instead of trusting aggregate timestamps; issue-body writes re-read and validate current content immediately before mutation, fail closed on concurrent edits or malformed markers, and document the remaining non-atomic read-before-write window. `maintain` applies the configured lifecycle statuses and archive policy, corrects closed-not-planned items mistakenly marked done, keeps mapped project fields and handovers synchronized (including already archived items and stale handovers after native automation), retries failed handover updates on later runs, and restores reopened/open archived items to active tracking. Built-in project workflow settings are UI-managed where APIs do not support them; disable broad closure-driven completion automation or use agent-driven maintenance when native automation is insufficient. See `skills/track-work/references/configuration.md`, `skills/track-work/references/issue-handover.md`, `skills/track-work/references/automation.md` and `skills/track-work/references/coordination.md`.
+
+### Optional private coordination repository
+
+An explicitly opt-in private coordination repository can track one issue per
+cross-repository initiative without mirroring source issues or duplicating the
+implementation backlog. Configure it in trusted version 1 user configuration
+outside public repositories, or with `--coordination-repository` /
+`TRACK_WORK_COORDINATION_REPOSITORY`; existing files and legacy configurations
+keep their previous behavior with no coordination API calls.
+
+```json
+{
+  "version": 1,
+  "project_url": "https://github.com/users/OWNER/projects/1",
+  "coordination": {
+    "repository": "OWNER/PRIVATE-COORDINATION-REPO",
+    "label": "coordination"
+  }
+}
+```
+
+```sh
+python3 skills/track-work/scripts/track_work.py coordinate --dry-run \
+  --initiative initiative-id --coordination-status "In progress" \
+  --coordination-next-action "Implement the coordinated slice" \
+  --coordination-waiting-on "Agent" \
+  --coordination-source OWNER/REPO#123
+python3 skills/track-work/scripts/track_work.py coordinate \
+  --initiative initiative-id --coordination-status "In progress" \
+  --coordination-next-action "Implement the coordinated slice" \
+  --coordination-waiting-on "Agent" \
+  --coordination-source OWNER/REPO#123
+```
+
+`coordinate` creates or updates one managed coordination section in a
+verified-private repository, preserves human-authored content, supports
+explicit adoption via `--coordination-issue`, and is idempotent with read-back
+verification and concurrent-edit protection. `update` and `reconcile` plans can
+request coordination explicitly as a separate target, so an unavailable
+coordination repository never erases or falsely reports source/project updates.
+`create-pr`, `monitor-pr` and `stack-pr` delegate to `track-work` only when
+coordination is explicitly requested or an existing association is verified;
+preparation-only and read-only boundaries remain intact, and private
+coordination identifiers, discussion links and private source details are
+never written to public artifacts. See
+`skills/track-work/references/coordination.md` for privacy, reconciliation,
+concurrency limitations, partial-failure recovery and setup guidance.
 
 ## Usage
 

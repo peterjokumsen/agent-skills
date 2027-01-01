@@ -110,6 +110,18 @@ field-by-field:
   values are preserved.
 - Dry-runs and unchanged reconciliation perform no writes.
 
+## Coordination boundary
+
+Optional private coordination issues use separate markers
+(`track-work:coordination:start`/`end`) and the contract in
+[coordination.md](coordination.md). Do not copy coordination identifiers,
+private coordination issue links, discussion links or private source details
+into the public issue handover section. Public source handovers fail closed on
+the configured coordination repository reference and coordination markers;
+private source handovers still preserve the same concise handover fields
+without mirroring coordination content. Coordination updates never replace or
+erase source project/issue reconciliation outcomes.
+
 ## Lifecycle states
 
 - Open issues are active tracking; the configured done status is rejected.

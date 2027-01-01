@@ -137,7 +137,8 @@ class SkillRoutingTests(unittest.TestCase):
         skill = SKILLS / "track-work"
         for relative in (
             "SKILL.md", "references/configuration.md", "references/automation.md",
-            "references/issue-handover.md", "scripts/track_work.py",
+            "references/issue-handover.md", "references/coordination.md",
+            "scripts/track_work.py",
             "scripts/track_work_core.py", "scripts/track_work_github.py",
             "scripts/track_work_service.py",
             "scripts/track_work_coordination.py",
@@ -151,6 +152,7 @@ class SkillRoutingTests(unittest.TestCase):
         combined = " ".join(
             read(str(path.relative_to(ROOT)))
             for path in (skill / "SKILL.md", skill / "references" / "issue-handover.md",
+                         skill / "references" / "coordination.md",
                          skill / "scripts" / "track_work_core.py",
                          skill / "scripts" / "track_work_github.py",
                          skill / "scripts" / "track_work_service.py",
@@ -161,7 +163,8 @@ class SkillRoutingTests(unittest.TestCase):
             "partial", "reopened", "not_planned", "privacy_violation",
             "path_not_allowed", "untrusted", "concurrent_edit",
             "reconciliation_conflict", "configuration_missing",
-            "project_url", "version: 1",
+            "project_url", "version: 1", "coordination_not_configured",
+            "track-work:coordination:start", "duplicate_coordination",
         ):
             self.assertIn(guard, combined)
 
@@ -188,6 +191,40 @@ class SkillRoutingTests(unittest.TestCase):
         self.assertIn("issue-only", create.lower() + stack_lower)
         self.assertIn("do not duplicate project logic", stack_lower)
         self.assertIn("do not mark work done", stack_lower)
+
+    def test_coordination_documentation_covers_config_privacy_and_recovery(self):
+        manifest = read("skills/track-work/references/coordination.md")
+        config = read("skills/track-work/references/configuration.md")
+        skill = read("skills/track-work/SKILL.md")
+        readme = read("README.md")
+        guidance = read("docs/global-agents.md")
+        combined = " ".join((manifest, config, skill, readme, guidance)).lower()
+        for required in (
+            "coordination.repository", "coordination.label",
+            "track_work_coordination_repository",
+            "track_work_coordination_label",
+            "--coordination-repository",
+            "--coordination-label",
+            "coordinate", "initiative id", "coordination:start",
+            "privacy", "verified private", "unknown visibility",
+            "private source details", "discussion links",
+            "explicitly requested", "existing association is verified",
+            "preparation-only", "read-only",
+            "duplicate_coordination", "coordination_conflict",
+            "concurrent_edit", "read-before-write", "residual race",
+            "immediately before every coordination mutation",
+            "generated default titles", "conflicting issues are never deleted",
+            "repository id", "github client mutation boundary",
+            "public-repository", "partial", "retry", "read_back_mismatch",
+            "coordination_label",
+            "maintain", "never", "backward compatibility",
+            "legacy", "no coordination api calls",
+            "managed section", "human-authored",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, combined)
+        self.assertIn("skills/track-work/references/coordination.md", readme)
+        self.assertIn("optional private coordination", guidance.lower())
 
     def test_coordination_integration_is_optional_private_and_delegated(self):
         create = read("skills/create-pr/SKILL.md")
