@@ -621,6 +621,7 @@ class ConfigAndPathTests(unittest.TestCase):
                  "lifecycle": {"done_status": "Done", "extra": "X"}},
                 {"version": 1, "owner": "owner", "project": "T", "token": "secret"},
             ]
+            env = test_env(root)
             for index, data in enumerate(bad_cases):
                 with self.subTest(index=index, data=data):
                     path = root / f"bad-{index}.json"
@@ -628,26 +629,27 @@ class ConfigAndPathTests(unittest.TestCase):
                     args = {"config": str(path), "owner": None, "project": None,
                             "project_number": None, "project_url": None}
                     with self.assertRaises(TrackWorkError) as ctx:
-                        resolve_config(args, cwd=root, env=test_env(root))
+                        resolve_config(args, cwd=root, env=env)
                     self.assertEqual(ctx.exception.kind, "config_invalid")
 
     def test_personal_and_organization_project_urls(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
+            env = test_env(root)
             for url, expected_owner, expected_number in (
                 ("https://github.com/users/alice/projects/12", "alice", 12),
                 ("https://github.com/orgs/acme/projects/9", "acme", 9),
             ):
                 args = {"config": None, "owner": None, "project": None,
                         "project_number": None, "project_url": url}
-                config = resolve_config(args, cwd=root, env=test_env(root))
+                config = resolve_config(args, cwd=root, env=env)
                 self.assertEqual((config.owner, config.selector_type, config.selector),
                                  (expected_owner, "number", expected_number))
             args = {"config": None, "owner": "other", "project": None,
                     "project_number": None,
                     "project_url": "https://github.com/orgs/acme/projects/9"}
             with self.assertRaises(TrackWorkError) as ctx:
-                resolve_config(args, cwd=root, env=test_env(root))
+                resolve_config(args, cwd=root, env=env)
             self.assertEqual(ctx.exception.kind, "config_invalid")
 
 
@@ -967,8 +969,10 @@ class ReconcileSyncTests(unittest.TestCase):
         self.client.set_calls.clear()
         self.client.body_calls.clear()
         self.client.label_add_calls.clear()
+        conflict_spec = make_spec("owner/a#1")
+        conflict_time = NOW + timedelta(hours=1)
         with self.assertRaises(TrackWorkError) as ctx:
-            self.run_sync([make_spec("owner/a#1")], now=NOW + timedelta(hours=1))
+            self.run_sync([conflict_spec], now=conflict_time)
         self.assertEqual(ctx.exception.kind, "reconciliation_conflict")
         self.assertIn("No writes were made", ctx.exception.message)
         self.assertEqual((self.client.add_calls, self.client.set_calls,
@@ -1000,8 +1004,9 @@ class ReconcileSyncTests(unittest.TestCase):
             handover_body(status="In progress", next_action="Act", waiting_on="Agent",
                           related="#99", last_update="2027-01-01T00:00:00Z"),
         )
+        conflict_spec = make_spec("owner/a#1")
         with self.assertRaises(TrackWorkError) as ctx:
-            self.run_sync([make_spec("owner/a#1")])
+            self.run_sync([conflict_spec])
         self.assertEqual(ctx.exception.kind, "reconciliation_conflict")
         self.assertIn("Status", ctx.exception.message)
         self.assertNotIn("Next action", ctx.exception.message)
@@ -1048,8 +1053,9 @@ class ReconcileSyncTests(unittest.TestCase):
                           waiting_on="Agent"),
         )
         original_body = issue.body
+        conflict_spec = make_spec("owner/a#1")
         with self.assertRaises(TrackWorkError) as ctx:
-            self.run_sync([make_spec("owner/a#1")])
+            self.run_sync([conflict_spec])
         message = ctx.exception.message
         self.assertEqual(ctx.exception.kind, "reconciliation_conflict")
         self.assertEqual(ctx.exception.exit_code, 2)
@@ -1278,8 +1284,8 @@ class MaintainTests(unittest.TestCase):
                   list(self.client.body_calls))
         rerun = self.run_maintain()
         self.assertTrue(rerun["ok"])
-        self.assertEqual((self.client.set_calls, self.client.archive_calls,
-                          self.client.body_calls), before)
+        self.assertEqual(before, (self.client.set_calls, self.client.archive_calls,
+                                  self.client.body_calls))
 
     def test_failed_handover_update_remains_discoverable_and_retryable(self):
         issue = self.add_item(
@@ -1310,8 +1316,8 @@ class MaintainTests(unittest.TestCase):
                   list(self.client.body_calls))
         final = self.run_maintain()
         self.assertTrue(final["ok"])
-        self.assertEqual((self.client.set_calls, self.client.archive_calls,
-                          self.client.body_calls), before)
+        self.assertEqual(before, (self.client.set_calls, self.client.archive_calls,
+                                  self.client.body_calls))
 
     def test_closed_not_planned_done_is_corrected_and_never_archived(self):
         issue = self.add_item(
@@ -1337,8 +1343,8 @@ class MaintainTests(unittest.TestCase):
                   list(self.client.body_calls))
         rerun = self.run_maintain()
         self.assertTrue(rerun["ok"])
-        self.assertEqual((self.client.set_calls, self.client.archive_calls,
-                          self.client.body_calls), before)
+        self.assertEqual(before, (self.client.set_calls, self.client.archive_calls,
+                                  self.client.body_calls))
         self.assertFalse(item.archived)
 
     def test_reopened_native_status_with_stale_done_handover_is_corrected(self):
@@ -1428,7 +1434,7 @@ class MaintainTests(unittest.TestCase):
         before = (list(self.client.set_calls), list(self.client.body_calls))
         final = self.run_maintain()
         self.assertTrue(final["ok"])
-        self.assertEqual((self.client.set_calls, self.client.body_calls), before)
+        self.assertEqual(before, (self.client.set_calls, self.client.body_calls))
 
 
 class CustomProjectConfigTests(unittest.TestCase):
@@ -1470,8 +1476,8 @@ class CustomProjectConfigTests(unittest.TestCase):
         rerun = self.run_sync([spec])
         self.assertTrue(rerun["ok"])
         self.assertEqual(rerun["summary"]["unchanged"], 1)
-        self.assertEqual((self.client.add_calls, self.client.set_calls,
-                          self.client.body_calls, self.client.label_add_calls), before)
+        self.assertEqual(before, (self.client.add_calls, self.client.set_calls,
+                                  self.client.body_calls, self.client.label_add_calls))
 
     def test_custom_option_lists_validate_issue_only_and_project_updates(self):
         invalid_cases = [
@@ -1479,10 +1485,11 @@ class CustomProjectConfigTests(unittest.TestCase):
             (make_spec("owner/a#1", waiting_on="Owner"), "Responsible"),
             (make_spec("owner/a#1", status="Review"), "Workflow"),
         ]
+        issue_only_config = custom_config(issue_only=True)
         for spec, field_name in invalid_cases:
             with self.subTest(fields=spec.fields):
                 with self.assertRaises(TrackWorkError) as ctx:
-                    self.run_sync([spec], config=custom_config(issue_only=True))
+                    self.run_sync([spec], config=issue_only_config)
                 self.assertEqual(ctx.exception.kind, "invalid_option")
                 self.assertIn(field_name, ctx.exception.message)
                 self.assertIn("configured options", ctx.exception.message)
@@ -1806,9 +1813,10 @@ class CliAndGithubTests(unittest.TestCase):
         client = FakeClient(project, [])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
+            env = test_env(root)
             with self.assertRaises(TrackWorkError) as ctx:
                 cli.run(["discover"], client=client, cwd=root,
-                        env=test_env(root), interactive=False)
+                        env=env, interactive=False)
             self.assertEqual(ctx.exception.kind, "configuration_missing")
             message = ctx.exception.message
             self.assertIn("Tracker", message)
@@ -1820,7 +1828,7 @@ class CliAndGithubTests(unittest.TestCase):
                               client.body_calls), (0, [], []))
             with self.assertRaises(TrackWorkError):
                 cli.run(["discover", "--owner", "acme"], client=client, cwd=root,
-                        env=test_env(root), interactive=False)
+                        env=env, interactive=False)
             self.assertEqual(client.list_projects_calls[-1], "acme")
 
     def test_setup_interactive_discovers_selects_and_saves_global_config(self):

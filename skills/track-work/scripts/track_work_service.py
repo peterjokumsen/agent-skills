@@ -373,7 +373,7 @@ def _apply_project(
 
 
 def _project_outcome(
-    client: Any, config: Config, project: Project, spec: ItemSpec, issue: IssueInfo,
+    client: Any, config: Config, project: Project, issue: IssueInfo,
     existing_items: List[ProjectItem], desired_fields: Dict[str, str],
     dry_run: bool,
 ) -> ProjectOutcome:
@@ -761,7 +761,7 @@ def _reconcile_item(client: Any, project: Optional[Project], config: Config,
     else:
         try:
             outcome = _project_outcome(
-                client, config, project, spec, issue, selected_items, desired, dry_run
+                client, config, project, issue, selected_items, desired, dry_run
             )
             project_outcome = outcome.as_dict()
         except TrackWorkError as exc:
@@ -894,6 +894,68 @@ def _parse_closed_at(value: Optional[str]) -> Optional[datetime]:
     return _parse_time(value)
 
 
+def _validate_maintenance_setup(project: Project, config: Config,
+                                days: int, dry_run: bool) -> None:
+    if days < 0:
+        raise TrackWorkError("validation_error", "archive-days must be non-negative", 2)
+    require_fields(project, config)
+    status_field = _required_field(project, config, "status")
+    for status_value in (config.done_status, config.backlog_status):
+        if status_field.option(status_value) is None:
+            raise TrackWorkError(
+                "invalid_option",
+                f"Status field '{status_field.name}' has no '{status_value}' option",
+                2,
+            )
+    if not dry_run and not project.viewer_can_update:
+        raise TrackWorkError(
+            "permission_denied",
+            "Authenticated user cannot update the configured GitHub Project",
+            3,
+        )
+
+
+def _resolve_maintenance_issues(client: Any,
+                                issue_items: List[ProjectItem]) -> Dict[str, IssueInfo]:
+    refs: List[IssueRef] = []
+    for item in issue_items:
+        try:
+            refs.append(parse_ref(item.issue_url))
+        except TrackWorkError:
+            pass
+    if not refs:
+        return {}
+    try:
+        return client.resolve_issues(refs)
+    except TrackWorkError:
+        return {}
+
+
+def _maintain_project_item(
+    client: Any, config: Config, project: Project, item: ProjectItem,
+    issues: Dict[str, IssueInfo], dry_run: bool, cutoff: datetime,
+    moment: datetime,
+) -> List[Dict[str, Any]]:
+    try:
+        ref = parse_ref(item.issue_url)
+        issue = issues.get(ref.key) or client.get_issue(ref)
+    except TrackWorkError as exc:
+        return [{
+            "issue": item.issue_url, "item_id": item.id, "action": "failed",
+            "errors": [error_entry(item.issue_url, "maintain", exc)],
+        }]
+    try:
+        return _maintain_item(
+            client, config, project, item, issue, dry_run, cutoff, moment
+        ) or []
+    except TrackWorkError as exc:
+        return [{
+            "issue": item.issue_url, "item_id": item.id,
+            "action": "failed",
+            "errors": [error_entry(item.issue_url, "maintain", exc)],
+        }]
+
+
 def maintain(client: Any, project: Project, dry_run: bool,
              archive_days: Optional[int] = None,
              now: Optional[datetime] = None,
@@ -901,70 +963,19 @@ def maintain(client: Any, project: Project, dry_run: bool,
     if config is None:
         config = Config(None, None, None, "work-tracked")
     days = config.archive_days if archive_days is None else archive_days
-    if days < 0:
-        raise TrackWorkError("validation_error", "archive-days must be non-negative", 2)
-    require_fields(project, config)
-    status_field = _required_field(project, config, "status")
-    done_option = status_field.option(config.done_status)
-    if done_option is None:
-        raise TrackWorkError(
-            "invalid_option",
-            f"Status field '{status_field.name}' has no '{config.done_status}' option",
-            2,
-        )
-    backlog_option = status_field.option(config.backlog_status)
-    if backlog_option is None:
-        raise TrackWorkError(
-            "invalid_option",
-            f"Status field '{status_field.name}' has no '{config.backlog_status}' option",
-            2,
-        )
-    if not dry_run and not project.viewer_can_update:
-        raise TrackWorkError(
-            "permission_denied",
-            "Authenticated user cannot update the configured GitHub Project",
-            3,
-        )
+    _validate_maintenance_setup(project, config, days, dry_run)
     moment = now or datetime.now(timezone.utc)
     cutoff = moment.astimezone(timezone.utc) - timedelta(days=days)
     issue_items = [
         item for item in project.items
         if item.content_type == "ISSUE" and item.issue_url
     ]
-    refs: List[IssueRef] = []
-    for item in issue_items:
-        try:
-            refs.append(parse_ref(item.issue_url))
-        except TrackWorkError:
-            pass
-    issues: Dict[str, IssueInfo] = {}
-    if refs:
-        try:
-            issues = client.resolve_issues(refs)
-        except TrackWorkError:
-            issues = {}
+    issues = _resolve_maintenance_issues(client, issue_items)
     results: List[Dict[str, Any]] = []
     for item in issue_items:
-        try:
-            ref = parse_ref(item.issue_url)
-            issue = issues.get(ref.key) or client.get_issue(ref)
-        except TrackWorkError as exc:
-            results.append({
-                "issue": item.issue_url, "item_id": item.id, "action": "failed",
-                "errors": [error_entry(item.issue_url, "maintain", exc)],
-            })
-            continue
-        try:
-            item_results = _maintain_item(
-                client, config, project, item, issue, dry_run, cutoff, moment
-            )
-        except TrackWorkError as exc:
-            item_results = [{
-                "issue": item.issue_url, "item_id": item.id,
-                "action": "failed", "errors": [error_entry(item.issue_url, "maintain", exc)],
-            }]
-        if item_results:
-            results.extend(item_results)
+        results.extend(_maintain_project_item(
+            client, config, project, item, issues, dry_run, cutoff, moment
+        ))
     errors = [entry for result in results for entry in result.get("errors", [])]
     return {
         "ok": not errors,
@@ -1035,7 +1046,7 @@ def _maintain_item(client: Any, config: Config, project: Project, item: ProjectI
 
 
 def _maintenance_handover_plan(
-    issue: IssueInfo, item: ProjectItem, existing: Optional[Handover],
+    issue: IssueInfo, existing: Optional[Handover],
     shared: Dict[str, Optional[str]], now: datetime,
 ) -> Tuple[Optional[str], bool]:
     metadata = _maintenance_metadata(existing, shared)
@@ -1080,21 +1091,39 @@ def _apply_maintenance_mutations(
     return project_errors, issue_errors, applied_fields, handover_updated
 
 
-def _maintain_open_item(client: Any, config: Config, project: Project,
-                        item: ProjectItem, issue: IssueInfo, dry_run: bool,
-                        now: datetime) -> Optional[List[Dict[str, Any]]]:
-    existing = parse_handover(issue.body)
+def _handover_issue_results(
+    item: ProjectItem, issue_errors: List[Dict[str, str]],
+    handover_updated: bool, dry_run: bool, reason: str,
+) -> List[Dict[str, Any]]:
+    if issue_errors:
+        return [_maintain_result(
+            item, "failed", "handover_error", errors=issue_errors
+        )]
+    if handover_updated:
+        return [_maintain_result(
+            item, "would_update_handover" if dry_run else "handover_updated",
+            reason,
+        )]
+    return []
+
+
+def _open_status_override(project_status: Optional[str], existing: Optional[Handover],
+                          item: ProjectItem, config: Config) -> Optional[str]:
+    if item.archived or project_status in (None, config.done_status):
+        return config.backlog_status
+    handover_status = _clean_value(_handover_value(existing, "status"))
+    if handover_status == config.done_status:
+        return project_status
+    return None
+
+
+def _plan_open_item(config: Config, project: Project, item: ProjectItem,
+                    issue: IssueInfo, existing: Optional[Handover],
+                    now: datetime) -> Dict[str, Any]:
     status_field = config.fields["status"]
     project_status = _clean_value(item.values.get(status_field))
-    needs_unarchive = item.archived
     needs_status_reset = project_status in (None, config.done_status)
-    handover_status = _clean_value(_handover_value(existing, "status"))
-    if needs_unarchive or needs_status_reset:
-        status_override = config.backlog_status
-    elif handover_status == config.done_status:
-        status_override = project_status
-    else:
-        status_override = None
+    status_override = _open_status_override(project_status, existing, item, config)
     overrides = {"status": status_override} if status_override is not None else None
     shared, _sources = _resolve_shared_fields(
         config, None, existing, item, issue.ref, overrides=overrides
@@ -1102,19 +1131,26 @@ def _maintain_open_item(client: Any, config: Config, project: Project,
     desired = _desired_project_fields_from_shared(shared)
     _validate_project_fields(config, project, desired)
     new_body, handover_changed = _maintenance_handover_plan(
-        issue, item, existing, shared, now
+        issue, existing, shared, now
     )
-    changes = _project_changes(config, project, item, desired)
-    if not (needs_unarchive or needs_status_reset or changes or handover_changed):
-        return None
-    project_errors, issue_errors, applied_fields, handover_updated = (
-        _apply_maintenance_mutations(
-            client, project, item, issue, changes, needs_unarchive, new_body, dry_run
-        )
-    )
+    return {
+        "needs_unarchive": item.archived,
+        "needs_status_reset": needs_status_reset,
+        "changes": _project_changes(config, project, item, desired),
+        "new_body": new_body,
+        "handover_changed": handover_changed,
+    }
+
+
+def _open_item_results(
+    item: ProjectItem, project_errors: List[Dict[str, str]],
+    issue_errors: List[Dict[str, str]], applied_fields: List[str],
+    handover_updated: bool, dry_run: bool, plan: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    needs_unarchive = plan["needs_unarchive"]
+    needs_status_reset = plan["needs_status_reset"]
     results: List[Dict[str, Any]] = []
-    restore = needs_unarchive or needs_status_reset
-    if restore:
+    if needs_unarchive or needs_status_reset:
         actions = []
         if needs_unarchive:
             actions.append("unarchive")
@@ -1138,16 +1174,33 @@ def _maintain_open_item(client: Any, config: Config, project: Project,
         results.append(_maintain_result(
             item, action, "reconciled_project_fields", fields=applied_fields
         ))
-    if issue_errors:
-        results.append(_maintain_result(
-            item, "failed", "handover_error", errors=issue_errors
-        ))
-    elif handover_updated:
-        results.append(_maintain_result(
-            item, "would_update_handover" if dry_run else "handover_updated",
-            "reconciled_handover",
-        ))
+    results.extend(_handover_issue_results(
+        item, issue_errors, handover_updated, dry_run, "reconciled_handover"
+    ))
     return results
+
+
+def _maintain_open_item(client: Any, config: Config, project: Project,
+                        item: ProjectItem, issue: IssueInfo, dry_run: bool,
+                        now: datetime) -> Optional[List[Dict[str, Any]]]:
+    existing = parse_handover(issue.body)
+    plan = _plan_open_item(config, project, item, issue, existing, now)
+    changes = plan["changes"]
+    if not (
+        plan["needs_unarchive"] or plan["needs_status_reset"]
+        or changes or plan["handover_changed"]
+    ):
+        return None
+    project_errors, issue_errors, applied_fields, handover_updated = (
+        _apply_maintenance_mutations(
+            client, project, item, issue, changes, plan["needs_unarchive"],
+            plan["new_body"], dry_run,
+        )
+    )
+    return _open_item_results(
+        item, project_errors, issue_errors, applied_fields, handover_updated,
+        dry_run, plan,
+    )
 
 
 def _not_planned_target_status(
@@ -1177,6 +1230,28 @@ def _not_planned_target_status(
     return _value
 
 
+def _not_planned_project_results(
+    item: ProjectItem, status_field: str,
+    project_errors: List[Dict[str, str]], applied_fields: List[str],
+    dry_run: bool,
+) -> List[Dict[str, Any]]:
+    if project_errors:
+        return [_maintain_result(
+            item, "failed", "project_error", errors=project_errors
+        )]
+    if not applied_fields:
+        return []
+    if status_field in applied_fields:
+        action = "would_correct" if dry_run else "corrected"
+        return [_maintain_result(
+            item, action, "closed_not_planned_not_done", fields=applied_fields
+        )]
+    action = "would_update_project" if dry_run else "project_updated"
+    return [_maintain_result(
+        item, action, "reconciled_project_fields", fields=applied_fields
+    )]
+
+
 def _maintain_not_planned_item(
     client: Any, config: Config, project: Project, item: ProjectItem,
     issue: IssueInfo, dry_run: bool, now: datetime,
@@ -1194,9 +1269,8 @@ def _maintain_not_planned_item(
     changes = _project_changes(config, project, item, desired_existing)
     _validate_project_fields(config, project, desired_existing)
     new_body, handover_changed = _maintenance_handover_plan(
-        issue, item, existing, shared, now
+        issue, existing, shared, now
     )
-    results: List[Dict[str, Any]] = []
     if not changes and not handover_changed:
         return [_maintain_result(item, "skipped", "closed_not_planned")]
     project_errors, issue_errors, applied_fields, handover_updated = (
@@ -1204,31 +1278,68 @@ def _maintain_not_planned_item(
             client, project, item, issue, changes, False, new_body, dry_run
         )
     )
-    if project_errors:
-        results.append(_maintain_result(
-            item, "failed", "project_error", errors=project_errors
-        ))
-    elif applied_fields:
-        status_changed = status_field in applied_fields
-        action = ("would_correct" if dry_run else "corrected") if status_changed else (
-            "would_update_project" if dry_run else "project_updated"
-        )
-        results.append(_maintain_result(
-            item, action,
-            "closed_not_planned_not_done" if status_changed else "reconciled_project_fields",
-            fields=applied_fields,
-        ))
-    if issue_errors:
-        results.append(_maintain_result(
-            item, "failed", "handover_error", errors=issue_errors
-        ))
-    elif handover_updated:
-        results.append(_maintain_result(
-            item, "would_update_handover" if dry_run else "handover_updated",
-            "reconciled_handover",
-        ))
+    results = _not_planned_project_results(
+        item, status_field, project_errors, applied_fields, dry_run
+    )
+    results.extend(_handover_issue_results(
+        item, issue_errors, handover_updated, dry_run, "reconciled_handover"
+    ))
     results.append(_maintain_result(item, "skipped", "closed_not_planned"))
     return results
+
+
+def _closed_completed_project_results(
+    item: ProjectItem, status_field: str, config: Config, status_was_done: bool,
+    project_errors: List[Dict[str, str]], applied_fields: List[str],
+    dry_run: bool,
+) -> List[Dict[str, Any]]:
+    if project_errors:
+        return [_maintain_result(
+            item, "failed", "project_error", errors=project_errors
+        )]
+    if not applied_fields:
+        return []
+    if not status_was_done and status_field in applied_fields:
+        return [_maintain_result(
+            item, "would_mark_done" if dry_run else "marked_done",
+            "completed_issue", field=status_field, to=config.done_status,
+        )]
+    return [_maintain_result(
+        item, "would_update_project" if dry_run else "project_updated",
+        "reconciled_project_fields", fields=applied_fields,
+    )]
+
+
+def _closed_completed_archive_results(
+    client: Any, config: Config, project: Project, item: ProjectItem,
+    issue: IssueInfo, cutoff: datetime, dry_run: bool,
+    project_errors: List[Dict[str, str]],
+    issue_errors: List[Dict[str, str]],
+) -> List[Dict[str, Any]]:
+    closed_at = _parse_closed_at(issue.closed_at or item.closed_at)
+    if closed_at is None:
+        return [_maintain_result(
+            item, "skipped", "missing_or_invalid_closed_at"
+        )]
+    if not config.archive_enabled or closed_at > cutoff or item.archived:
+        return []
+    if project_errors or issue_errors:
+        return []
+    action = "would_archive" if dry_run else "archived"
+    result = _maintain_result(
+        item, action, "closed_completed_done_old_enough",
+        closed_at=issue.closed_at or item.closed_at,
+    )
+    if dry_run:
+        return [result]
+    try:
+        _archive_safely(client, project, item)
+    except TrackWorkError as exc:
+        return [_maintain_result(
+            item, "failed", "archive_error",
+            errors=[error_entry(issue.ref, "project", exc)],
+        )]
+    return [result]
 
 
 def _maintain_closed_completed(
@@ -1245,10 +1356,9 @@ def _maintain_closed_completed(
     desired = _desired_project_fields_from_shared(shared)
     _validate_project_fields(config, project, desired)
     new_body, handover_changed = _maintenance_handover_plan(
-        issue, item, existing, shared, now
+        issue, existing, shared, now
     )
     changes = _project_changes(config, project, item, desired)
-    results: List[Dict[str, Any]] = []
     if not changes and not handover_changed:
         project_errors: List[Dict[str, str]] = []
         issue_errors: List[Dict[str, str]] = []
@@ -1261,52 +1371,17 @@ def _maintain_closed_completed(
             )
         )
     status_was_done = _clean_value(item.values.get(status_field)) == config.done_status
-    if project_errors:
-        results.append(_maintain_result(
-            item, "failed", "project_error", errors=project_errors
-        ))
-    elif applied_fields:
-        if not status_was_done and status_field in applied_fields:
-            results.append(_maintain_result(
-                item, "would_mark_done" if dry_run else "marked_done",
-                "completed_issue", field=status_field, to=config.done_status,
-            ))
-        else:
-            results.append(_maintain_result(
-                item, "would_update_project" if dry_run else "project_updated",
-                "reconciled_project_fields", fields=applied_fields,
-            ))
-    if issue_errors:
-        results.append(_maintain_result(
-            item, "failed", "handover_error", errors=issue_errors
-        ))
-    elif handover_updated:
-        results.append(_maintain_result(
-            item, "would_update_handover" if dry_run else "handover_updated",
-            "completed_issue_handover",
-        ))
-    closed_at = _parse_closed_at(issue.closed_at or item.closed_at)
-    if closed_at is None:
-        results.append(_maintain_result(
-            item, "skipped", "missing_or_invalid_closed_at"
-        ))
-        return results
-    if config.archive_enabled and closed_at <= cutoff and not item.archived:
-        if project_errors or issue_errors:
-            return results
-        action = "would_archive" if dry_run else "archived"
-        results.append(_maintain_result(
-            item, action, "closed_completed_done_old_enough",
-            closed_at=issue.closed_at or item.closed_at,
-        ))
-        if not dry_run:
-            try:
-                _archive_safely(client, project, item)
-            except TrackWorkError as exc:
-                results[-1] = _maintain_result(
-                    item, "failed", "archive_error",
-                    errors=[error_entry(issue.ref, "project", exc)],
-                )
+    results = _closed_completed_project_results(
+        item, status_field, config, status_was_done, project_errors,
+        applied_fields, dry_run,
+    )
+    results.extend(_handover_issue_results(
+        item, issue_errors, handover_updated, dry_run, "completed_issue_handover"
+    ))
+    results.extend(_closed_completed_archive_results(
+        client, config, project, item, issue, cutoff, dry_run,
+        project_errors, issue_errors,
+    ))
     return results
 
 

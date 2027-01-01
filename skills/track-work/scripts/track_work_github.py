@@ -163,37 +163,46 @@ class GhClient:
                 raise TrackWorkError("malformed_response", "Missing organization pagination cursor", 4)
         return logins
 
+    @staticmethod
+    def _next_cursor(connection: Dict[str, Any]) -> Optional[str]:
+        page = connection.get("pageInfo") or {}
+        if not page.get("hasNextPage"):
+            return None
+        after = page.get("endCursor")
+        if not after:
+            raise TrackWorkError("malformed_response", "Missing project pagination cursor", 4)
+        return after
+
+    def _list_owner_projects(self, login: str, require_owner: bool) -> List[Dict[str, Any]]:
+        projects: List[Dict[str, Any]] = []
+        after: Optional[str] = None
+        while True:
+            connection = self._owner_projects(login, after)
+            if connection is None:
+                if require_owner:
+                    raise TrackWorkError(
+                        "project_owner_not_found", "Project owner was not found", 2
+                    )
+                return []
+            nodes = connection.get("nodes")
+            if not isinstance(nodes, list):
+                raise TrackWorkError("malformed_response", "Invalid project list response", 4)
+            projects.extend(node for node in nodes if isinstance(node, dict))
+            after = self._next_cursor(connection)
+            if after is None:
+                return projects
+
     def list_projects(self, owner: Optional[str] = None) -> List[Dict[str, Any]]:
         owners = [owner] if owner else ["@me", *self._viewer_organizations()]
         projects: List[Dict[str, Any]] = []
         seen = set()
         for login in owners:
-            after: Optional[str] = None
-            while True:
-                connection = self._owner_projects(login, after)
-                if connection is None:
-                    if owner is not None:
-                        raise TrackWorkError(
-                            "project_owner_not_found", "Project owner was not found", 2
-                        )
-                    break
-                nodes = connection.get("nodes")
-                if not isinstance(nodes, list):
-                    raise TrackWorkError("malformed_response", "Invalid project list response", 4)
-                for node in nodes:
-                    if not isinstance(node, dict):
-                        continue
-                    project_id = node.get("id")
-                    if project_id in seen:
-                        continue
-                    seen.add(project_id)
-                    projects.append(node)
-                page = connection.get("pageInfo") or {}
-                if not page.get("hasNextPage"):
-                    break
-                after = page.get("endCursor")
-                if not after:
-                    raise TrackWorkError("malformed_response", "Missing project pagination cursor", 4)
+            for node in self._list_owner_projects(login, owner is not None):
+                project_id = node.get("id")
+                if project_id in seen:
+                    continue
+                seen.add(project_id)
+                projects.append(node)
         return projects
 
     def find_project(self, owner: str, selector_type: str, selector: Any) -> Dict[str, Any]:

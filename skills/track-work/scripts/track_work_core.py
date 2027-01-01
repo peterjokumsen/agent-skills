@@ -15,6 +15,7 @@ DEFAULT_ARCHIVE_DAYS = 14
 DEFAULT_TRACKING_LABEL = "work-tracked"
 DEFAULT_DONE_STATUS = "Done"
 DEFAULT_BACKLOG_STATUS = "Backlog"
+FIELD_KEYS = ("status", "priority", "next_action", "waiting_on", "discussion")
 DEFAULT_FIELDS = {
     "status": "Status",
     "priority": "Priority",
@@ -29,7 +30,6 @@ FIELD_TYPES = {
     "waiting_on": "SINGLE_SELECT",
     "discussion": "TEXT",
 }
-FIELD_KEYS = tuple(DEFAULT_FIELDS)
 MAX_CONFIG_BYTES = 1024 * 1024
 MAX_PLAN_BYTES = 5 * 1024 * 1024
 MAX_ISSUE_BODY = 65536
@@ -321,7 +321,7 @@ def _validate_string_list(value: Any, label: str) -> List[str]:
 def _validate_fields_map(value: Any) -> Dict[str, str]:
     if not isinstance(value, dict):
         raise TrackWorkError("config_invalid", "fields must be an object", 2)
-    unknown = sorted(set(value) - set(FIELD_KEYS))
+    unknown = sorted(key for key in value if key not in FIELD_KEYS)
     if unknown:
         raise TrackWorkError(
             "config_invalid", f"Unknown fields config key(s): {', '.join(unknown)}", 2
@@ -371,9 +371,7 @@ def _validate_archive(value: Any) -> Dict[str, Any]:
     return result
 
 
-def _validate_layer(data: Any, source: str) -> Dict[str, Any]:
-    if not isinstance(data, dict):
-        raise TrackWorkError("config_invalid", f"Config must be a JSON object: {source}", 2)
+def _validate_schema_keys(data: Dict[str, Any], source: str) -> None:
     if "version" not in data:
         unknown = sorted(set(data) - LEGACY_CONFIG_KEYS)
         if unknown:
@@ -384,42 +382,48 @@ def _validate_layer(data: Any, source: str) -> Dict[str, Any]:
                 "Use version: 1 for the extended schema",
                 2,
             )
-        allowed = LEGACY_CONFIG_KEYS
-    else:
-        version = data.get("version")
-        if isinstance(version, bool) or version != CONFIG_VERSION:
-            raise TrackWorkError(
-                "config_invalid", f"Unsupported config version: expected {CONFIG_VERSION}", 2
-            )
-        unknown = sorted(set(data) - V1_CONFIG_KEYS)
-        if unknown:
-            raise TrackWorkError(
-                "config_invalid", f"Unknown config key(s): {', '.join(unknown)}", 2
-            )
-        allowed = V1_CONFIG_KEYS
+        return
+    version = data.get("version")
+    if isinstance(version, bool) or version != CONFIG_VERSION:
+        raise TrackWorkError(
+            "config_invalid", f"Unsupported config version: expected {CONFIG_VERSION}", 2
+        )
+    unknown = sorted(set(data) - V1_CONFIG_KEYS)
+    if unknown:
+        raise TrackWorkError(
+            "config_invalid", f"Unknown config key(s): {', '.join(unknown)}", 2
+        )
+
+
+def _validate_layer_entry(key: str, value: Any) -> Any:
+    if key == "project_number":
+        return _validate_project_number(value)
+    if key == "tracking_label":
+        return _validate_label_name(value)
+    if key in ("owner", "project", "project_url"):
+        return _validate_nonempty_text(value, key)
+    if key == "fields":
+        return _validate_fields_map(value)
+    if key == "lifecycle":
+        return _validate_lifecycle(value)
+    if key in ("status_options", "priority_options", "waiting_on_options"):
+        return _validate_string_list(value, key)
+    if key == "archive":
+        return _validate_archive(value)
+    raise TrackWorkError("config_invalid", f"Unknown config key: {key}", 2)
+
+
+def _validate_layer(data: Any, source: str) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        raise TrackWorkError("config_invalid", f"Config must be a JSON object: {source}", 2)
+    _validate_schema_keys(data, source)
     selectors = [key for key in SELECTOR_KEYS if key in data]
     if len(selectors) > 1:
         raise TrackWorkError("config_invalid", "Config must define at most one project selector", 2)
     validated: Dict[str, Any] = {"version": CONFIG_VERSION}
     for key, value in data.items():
-        if key == "version":
-            continue
-        if key == "project_number":
-            validated[key] = _validate_project_number(value)
-        elif key == "tracking_label":
-            validated[key] = _validate_label_name(value)
-        elif key in ("owner", "project", "project_url"):
-            validated[key] = _validate_nonempty_text(value, key)
-        elif key == "fields":
-            validated[key] = _validate_fields_map(value)
-        elif key == "lifecycle":
-            validated[key] = _validate_lifecycle(value)
-        elif key in ("status_options", "priority_options", "waiting_on_options"):
-            validated[key] = _validate_string_list(value, key)
-        elif key == "archive":
-            validated[key] = _validate_archive(value)
-        elif key not in allowed:
-            raise TrackWorkError("config_invalid", f"Unknown config key: {key}", 2)
+        if key != "version":
+            validated[key] = _validate_layer_entry(key, value)
     return validated
 
 
@@ -493,6 +497,59 @@ def _parse_bool_env(raw: str, name: str) -> bool:
     raise TrackWorkError("config_invalid", f"{name} must be true or false", 2)
 
 
+def _parse_int_env(env: Dict[str, str], name: str) -> int:
+    try:
+        return int(env[name])
+    except ValueError:
+        raise TrackWorkError("config_invalid", f"{name} must be an integer", 2) from None
+
+
+def _env_fields_layer(env: Dict[str, str]) -> Dict[str, Any]:
+    field_env = {
+        "status": "TRACK_WORK_STATUS_FIELD",
+        "priority": "TRACK_WORK_PRIORITY_FIELD",
+        "next_action": "TRACK_WORK_NEXT_ACTION_FIELD",
+        "waiting_on": "TRACK_WORK_WAITING_ON_FIELD",
+        "discussion": "TRACK_WORK_DISCUSSION_FIELD",
+    }
+    fields = {key: env[name] for key, name in field_env.items() if name in env}
+    return {"fields": _validate_fields_map(fields)} if fields else {}
+
+
+def _env_lifecycle_layer(env: Dict[str, str]) -> Dict[str, Any]:
+    lifecycle = {}
+    if "TRACK_WORK_DONE_STATUS" in env:
+        lifecycle["done_status"] = env["TRACK_WORK_DONE_STATUS"]
+    if "TRACK_WORK_BACKLOG_STATUS" in env:
+        lifecycle["backlog_status"] = env["TRACK_WORK_BACKLOG_STATUS"]
+    return {"lifecycle": _validate_lifecycle(lifecycle)} if lifecycle else {}
+
+
+def _env_option_layers(env: Dict[str, str]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, name in (
+        ("status_options", "TRACK_WORK_STATUS_OPTIONS"),
+        ("priority_options", "TRACK_WORK_PRIORITY_OPTIONS"),
+        ("waiting_on_options", "TRACK_WORK_WAITING_ON_OPTIONS"),
+    ):
+        if name in env:
+            result[key] = _validate_string_list(
+                [item.strip() for item in env[name].split(",")], name
+            )
+    return result
+
+
+def _env_archive_layer(env: Dict[str, str]) -> Dict[str, Any]:
+    archive: Dict[str, Any] = {}
+    if "TRACK_WORK_ARCHIVE_DAYS" in env:
+        archive["days"] = _parse_int_env(env, "TRACK_WORK_ARCHIVE_DAYS")
+    if "TRACK_WORK_ARCHIVE_ENABLED" in env:
+        archive["enabled"] = _parse_bool_env(
+            env["TRACK_WORK_ARCHIVE_ENABLED"], "TRACK_WORK_ARCHIVE_ENABLED"
+        )
+    return {"archive": _validate_archive(archive)} if archive else {}
+
+
 def _env_layer(env: Dict[str, str]) -> Dict[str, Any]:
     layer: Dict[str, Any] = {}
     names = {
@@ -504,50 +561,14 @@ def _env_layer(env: Dict[str, str]) -> Dict[str, Any]:
         if name in env:
             layer[key] = env[name]
     if "TRACK_WORK_PROJECT_NUMBER" in env:
-        try:
-            number = int(env["TRACK_WORK_PROJECT_NUMBER"])
-        except ValueError:
-            raise TrackWorkError("config_invalid", "TRACK_WORK_PROJECT_NUMBER must be an integer", 2) from None
-        layer["project_number"] = _validate_project_number(number)
-    field_env = {
-        "status": "TRACK_WORK_STATUS_FIELD",
-        "priority": "TRACK_WORK_PRIORITY_FIELD",
-        "next_action": "TRACK_WORK_NEXT_ACTION_FIELD",
-        "waiting_on": "TRACK_WORK_WAITING_ON_FIELD",
-        "discussion": "TRACK_WORK_DISCUSSION_FIELD",
-    }
-    fields = {key: env[name] for key, name in field_env.items() if name in env}
-    if fields:
-        layer["fields"] = _validate_fields_map(fields)
-    lifecycle = {}
-    if "TRACK_WORK_DONE_STATUS" in env:
-        lifecycle["done_status"] = env["TRACK_WORK_DONE_STATUS"]
-    if "TRACK_WORK_BACKLOG_STATUS" in env:
-        lifecycle["backlog_status"] = env["TRACK_WORK_BACKLOG_STATUS"]
-    if lifecycle:
-        layer["lifecycle"] = _validate_lifecycle(lifecycle)
-    for key, name in (
-        ("status_options", "TRACK_WORK_STATUS_OPTIONS"),
-        ("priority_options", "TRACK_WORK_PRIORITY_OPTIONS"),
-        ("waiting_on_options", "TRACK_WORK_WAITING_ON_OPTIONS"),
-    ):
-        if name in env:
-            layer[key] = _validate_string_list(
-                [item.strip() for item in env[name].split(",")], name
-            )
-    archive: Dict[str, Any] = {}
-    if "TRACK_WORK_ARCHIVE_DAYS" in env:
-        try:
-            days = int(env["TRACK_WORK_ARCHIVE_DAYS"])
-        except ValueError:
-            raise TrackWorkError("config_invalid", "TRACK_WORK_ARCHIVE_DAYS must be an integer", 2) from None
-        archive["days"] = days
-    if "TRACK_WORK_ARCHIVE_ENABLED" in env:
-        archive["enabled"] = _parse_bool_env(
-            env["TRACK_WORK_ARCHIVE_ENABLED"], "TRACK_WORK_ARCHIVE_ENABLED"
+        layer["project_number"] = _validate_project_number(
+            _parse_int_env(env, "TRACK_WORK_PROJECT_NUMBER")
         )
-    if archive:
-        layer["archive"] = _validate_archive(archive)
+    for extra in (
+        _env_fields_layer(env), _env_lifecycle_layer(env),
+        _env_option_layers(env), _env_archive_layer(env),
+    ):
+        layer.update(extra)
     return layer
 
 
@@ -623,37 +644,40 @@ def _resolve_project_url(url: Any, owner: Optional[str]) -> Tuple[str, str, int]
     return parsed_owner, "number", number
 
 
-def resolve_config(args: Dict[str, Any], cwd: Optional[Path] = None,
-                   env: Optional[Dict[str, str]] = None,
-                   require_project: bool = True) -> Config:
-    env = dict(os.environ if env is None else env)
-    cwd = Path.cwd() if cwd is None else Path(cwd)
-    roots = trusted_roots(cwd, env)
-    merged, sources = _load_files(args, cwd, env, roots)
-    env_layer = _env_layer(env)
-    env_names = {
-        "owner": "TRACK_WORK_OWNER", "project": "TRACK_WORK_PROJECT",
-        "project_url": "TRACK_WORK_PROJECT_URL",
-        "tracking_label": "TRACK_WORK_TRACKING_LABEL",
-        "project_number": "TRACK_WORK_PROJECT_NUMBER",
-        "fields": "TRACK_WORK_FIELDS", "lifecycle": "TRACK_WORK_LIFECYCLE",
-        "status_options": "TRACK_WORK_STATUS_OPTIONS",
-        "priority_options": "TRACK_WORK_PRIORITY_OPTIONS",
-        "waiting_on_options": "TRACK_WORK_WAITING_ON_OPTIONS",
-        "archive": "TRACK_WORK_ARCHIVE",
-    }
-    for key, value in env_layer.items():
-        _merge_layer(merged, {key: value}, f"env:{env_names[key]}", sources)
-    cli_layer = _cli_layer(args)
-    for key, value in cli_layer.items():
+ENV_SOURCE_NAMES = {
+    "owner": "TRACK_WORK_OWNER", "project": "TRACK_WORK_PROJECT",
+    "project_url": "TRACK_WORK_PROJECT_URL",
+    "tracking_label": "TRACK_WORK_TRACKING_LABEL",
+    "project_number": "TRACK_WORK_PROJECT_NUMBER",
+    "fields": "TRACK_WORK_FIELDS", "lifecycle": "TRACK_WORK_LIFECYCLE",
+    "status_options": "TRACK_WORK_STATUS_OPTIONS",
+    "priority_options": "TRACK_WORK_PRIORITY_OPTIONS",
+    "waiting_on_options": "TRACK_WORK_WAITING_ON_OPTIONS",
+    "archive": "TRACK_WORK_ARCHIVE",
+}
+
+
+def _merge_runtime_layers(args: Dict[str, Any], env: Dict[str, str],
+                          merged: Dict[str, Any], sources: List[str]) -> None:
+    for key, value in _env_layer(env).items():
+        _merge_layer(
+            merged, {key: value}, f"env:{ENV_SOURCE_NAMES[key]}", sources
+        )
+    for key, value in _cli_layer(args).items():
         _merge_layer(merged, {key: value}, f"cli:{key}", sources)
-    label = _validate_label_name(merged.get("tracking_label", DEFAULT_TRACKING_LABEL))
+
+
+def _resolve_fields_setting(merged: Dict[str, Any]) -> Dict[str, str]:
     fields = dict(DEFAULT_FIELDS)
     fields.update(merged.get("fields") or {})
     if len(set(fields.values())) != len(fields):
         raise TrackWorkError(
             "config_invalid", "Configured project field mappings must be unique", 2
         )
+    return fields
+
+
+def _resolve_lifecycle_setting(merged: Dict[str, Any]) -> Tuple[str, str]:
     lifecycle = merged.get("lifecycle") or {}
     done_status = _validate_nonempty_text(
         lifecycle.get("done_status", DEFAULT_DONE_STATUS), "lifecycle.done_status"
@@ -666,23 +690,10 @@ def resolve_config(args: Dict[str, Any], cwd: Optional[Path] = None,
         raise TrackWorkError(
             "config_invalid", "lifecycle.done_status and backlog_status must differ", 2
         )
-    status_options = _validate_string_list(
-        merged.get("status_options", []), "status_options"
-    )
-    if status_options:
-        for special in (done_status, backlog_status):
-            if special not in status_options:
-                raise TrackWorkError(
-                    "config_invalid",
-                    f"status_options must include configured lifecycle status '{special}'",
-                    2,
-                )
-    priority_options = _validate_string_list(
-        merged.get("priority_options", []), "priority_options"
-    )
-    waiting_on_options = _validate_string_list(
-        merged.get("waiting_on_options", []), "waiting_on_options"
-    )
+    return done_status, backlog_status
+
+
+def _resolve_archive_setting(merged: Dict[str, Any]) -> Tuple[int, bool]:
     archive = merged.get("archive") or {}
     archive_days = archive.get("days", DEFAULT_ARCHIVE_DAYS)
     if isinstance(archive_days, bool) or not isinstance(archive_days, int) or archive_days < 0:
@@ -692,14 +703,61 @@ def resolve_config(args: Dict[str, Any], cwd: Optional[Path] = None,
     archive_enabled = archive.get("enabled", True)
     if not isinstance(archive_enabled, bool):
         raise TrackWorkError("config_invalid", "archive.enabled must be a boolean", 2)
-    options = dict(
-        fields=fields, done_status=done_status, backlog_status=backlog_status,
-        status_options=status_options, priority_options=priority_options,
-        waiting_on_options=waiting_on_options, archive_days=archive_days,
-        archive_enabled=archive_enabled, version=CONFIG_VERSION,
+    return archive_days, archive_enabled
+
+
+def _resolved_settings(merged: Dict[str, Any]) -> Dict[str, Any]:
+    label = _validate_label_name(merged.get("tracking_label", DEFAULT_TRACKING_LABEL))
+    fields = _resolve_fields_setting(merged)
+    done_status, backlog_status = _resolve_lifecycle_setting(merged)
+    status_options = _validate_string_list(
+        merged.get("status_options", []), "status_options"
     )
+    if status_options:
+        missing = [
+            status for status in (done_status, backlog_status)
+            if status not in status_options
+        ]
+        if missing:
+            raise TrackWorkError(
+                "config_invalid",
+                f"status_options must include configured lifecycle status '{missing[0]}'",
+                2,
+            )
+    priority_options = _validate_string_list(
+        merged.get("priority_options", []), "priority_options"
+    )
+    waiting_on_options = _validate_string_list(
+        merged.get("waiting_on_options", []), "waiting_on_options"
+    )
+    archive_days, archive_enabled = _resolve_archive_setting(merged)
+    return {
+        "label": label, "options": {
+            "fields": fields, "done_status": done_status,
+            "backlog_status": backlog_status,
+            "status_options": status_options,
+            "priority_options": priority_options,
+            "waiting_on_options": waiting_on_options,
+            "archive_days": archive_days, "archive_enabled": archive_enabled,
+            "version": CONFIG_VERSION,
+        },
+    }
+
+
+def resolve_config(args: Dict[str, Any], cwd: Optional[Path] = None,
+                   env: Optional[Dict[str, str]] = None,
+                   require_project: bool = True) -> Config:
+    env = dict(os.environ if env is None else env)
+    cwd = Path.cwd() if cwd is None else Path(cwd)
+    roots = trusted_roots(cwd, env)
+    merged, sources = _load_files(args, cwd, env, roots)
+    _merge_runtime_layers(args, env, merged, sources)
+    settings = _resolved_settings(merged)
     if not require_project:
-        return Config(None, None, None, label, sources, True, **options)
+        return Config(
+            None, None, None, settings["label"], sources, True,
+            **settings["options"],
+        )
     selectors = [key for key in SELECTOR_KEYS if key in merged]
     if not selectors:
         raise TrackWorkError(
@@ -712,7 +770,10 @@ def resolve_config(args: Dict[str, Any], cwd: Optional[Path] = None,
             2,
         )
     owner, selector_type, selector = _resolve_selector(merged)
-    return Config(owner, selector_type, selector, label, sources, False, **options)
+    return Config(
+        owner, selector_type, selector, settings["label"], sources, False,
+        **settings["options"],
+    )
 
 
 def parse_ref(value: Any, repo: Optional[str] = None) -> IssueRef:

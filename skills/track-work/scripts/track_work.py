@@ -8,8 +8,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from dataclasses import replace
-
 from track_work_core import (
     CONFIG_VERSION, Config, FIELD_KEYS, FIELD_TYPES, ItemSpec, PROJECT_URL,
     REPO, TrackWorkError, load_plan_file, normalize_related, parse_ref,
@@ -243,17 +241,16 @@ def _missing_config_error(client: Any, owner: Optional[str]) -> TrackWorkError:
     )
 
 
-def _resolve_setup_fields(project: Any, base_config: Config, interactive: bool,
-                          input_fn: Any) -> Dict[str, str]:
-    fields = dict(base_config.fields)
-    unresolved = [
-        key for key in FIELD_KEYS
-        if not (
-            project.fields.get(fields[key])
-            and project.fields[fields[key]].data_type == FIELD_TYPES[key]
-        )
+def _candidate_setup_fields(project: Any, expected: str,
+                            used: set) -> List[Any]:
+    return [
+        item for item in project.fields.values()
+        if item.data_type == expected and item.name not in used
     ]
-    used = {fields[key] for key in FIELD_KEYS if key not in unresolved}
+
+
+def _infer_setup_fields(project: Any, fields: Dict[str, str],
+                        unresolved: List[str], used: set) -> None:
     changed = True
     while changed:
         changed = False
@@ -262,35 +259,38 @@ def _resolve_setup_fields(project: Any, base_config: Config, interactive: bool,
             same_type = [item for item in unresolved if FIELD_TYPES[item] == expected]
             if len(same_type) != 1:
                 continue
-            candidates = [
-                item for item in project.fields.values()
-                if item.data_type == expected and item.name not in used
-            ]
-            if len(candidates) == 1:
-                fields[key] = candidates[0].name
-                used.add(fields[key])
-                unresolved.remove(key)
-                changed = True
-    if unresolved and not interactive:
-        available = ", ".join(
-            f"{item.name} ({item.data_type})"
-            for item in sorted(project.fields.values(), key=lambda item: item.name)
-        )
-        raise TrackWorkError(
-            "field_mapping_required",
-            f"Project '{safe_text(str(project.title), 100)}' does not match configured "
-            f"field mappings for: {', '.join(unresolved)}. Available fields: "
-            f"{available or 'none'}. Configure fields via --status-field/"
-            "--priority-field/--next-action-field/--waiting-on-field/--discussion-field "
-            "or version 1 config; no fields were created or changed.",
-            2,
-        )
+            candidates = _candidate_setup_fields(project, expected, used)
+            if len(candidates) != 1:
+                continue
+            fields[key] = candidates[0].name
+            used.add(fields[key])
+            unresolved.remove(key)
+            changed = True
+
+
+def _missing_field_mapping_error(project: Any,
+                                 unresolved: List[str]) -> TrackWorkError:
+    available = ", ".join(
+        f"{item.name} ({item.data_type})"
+        for item in sorted(project.fields.values(), key=lambda item: item.name)
+    )
+    return TrackWorkError(
+        "field_mapping_required",
+        f"Project '{safe_text(str(project.title), 100)}' does not match configured "
+        f"field mappings for: {', '.join(unresolved)}. Available fields: "
+        f"{available or 'none'}. Configure fields via --status-field/"
+        "--priority-field/--next-action-field/--waiting-on-field/--discussion-field "
+        "or version 1 config; no fields were created or changed.",
+        2,
+    )
+
+
+def _prompt_setup_fields(project: Any, fields: Dict[str, str],
+                         unresolved: List[str], used: set,
+                         input_fn: Any) -> None:
     for key in list(unresolved):
         expected = FIELD_TYPES[key]
-        candidates = [
-            item for item in project.fields.values()
-            if item.data_type == expected and item.name not in used
-        ]
+        candidates = _candidate_setup_fields(project, expected, used)
         if not candidates:
             raise TrackWorkError(
                 "field_missing",
@@ -310,6 +310,24 @@ def _resolve_setup_fields(project: Any, base_config: Config, interactive: bool,
         fields[key] = selected
         used.add(selected)
         unresolved.remove(key)
+
+
+def _resolve_setup_fields(project: Any, base_config: Config, interactive: bool,
+                          input_fn: Any) -> Dict[str, str]:
+    fields = dict(base_config.fields)
+    unresolved = [
+        key for key in FIELD_KEYS
+        if not (
+            project.fields.get(fields[key])
+            and project.fields[fields[key]].data_type == FIELD_TYPES[key]
+        )
+    ]
+    used = {fields[key] for key in FIELD_KEYS if key not in unresolved}
+    _infer_setup_fields(project, fields, unresolved, used)
+    if unresolved and not interactive:
+        raise _missing_field_mapping_error(project, unresolved)
+    if unresolved:
+        _prompt_setup_fields(project, fields, unresolved, used, input_fn)
     if len(set(fields.values())) != len(fields):
         raise TrackWorkError("config_invalid", "Field mappings must be unique", 2)
     return fields
@@ -397,17 +415,21 @@ def _config_from_setup(base_config: Config, project: Any, fields: Dict[str, str]
             "malformed_response", "Project URL is not a supported GitHub Project URL", 4
         )
     owner = match.group(1)
-    sources = list(base_config.sources) + ["setup"]
-    return replace(
-        base_config,
+    return Config(
         owner=owner,
         selector_type="number",
         selector=int(project.number),
+        tracking_label=base_config.tracking_label,
+        sources=list(base_config.sources) + ["setup"],
         issue_only=False,
         fields=fields,
         done_status=done_status,
         backlog_status=backlog_status,
-        sources=sources,
+        status_options=list(base_config.status_options),
+        priority_options=list(base_config.priority_options),
+        waiting_on_options=list(base_config.waiting_on_options),
+        archive_days=base_config.archive_days,
+        archive_enabled=base_config.archive_enabled,
         version=CONFIG_VERSION,
     )
 
@@ -535,17 +557,14 @@ def _setup_flow(args: argparse.Namespace, client: Any, cwd: Path,
     payload = _setup_config_file_payload(config, project)
     config_path = user_config_path(env)
     saved = False
-    if save_requested:
+    if save_requested or (
+        interactive and _prompt_yes_no(
+            f"Save this configuration globally to {config_path}?", input_fn, default=False
+        )
+    ):
         saved = _save_user_config(
             config_path, payload, cwd, env, force, interactive, input_fn
         )
-    elif interactive:
-        if _prompt_yes_no(
-            f"Save this configuration globally to {config_path}?", input_fn, default=False
-        ):
-            saved = _save_user_config(
-                config_path, payload, cwd, env, force, interactive, input_fn
-            )
     report = discover_project(project, config)
     report["command"] = "setup"
     report["interactive"] = interactive
@@ -558,6 +577,41 @@ def _setup_flow(args: argparse.Namespace, client: Any, cwd: Path,
             f"configuration to {config_path}."
         )
     return config, report
+
+
+def _run_setup_command(args: argparse.Namespace, client: Any, cwd: Path,
+                       env: Dict[str, str], interactive: bool,
+                       prompt_fn: Any) -> Dict[str, Any]:
+    base_config, selector_present = _load_setup_base(args, cwd, env)
+    _config, report = _setup_flow(
+        args, client, cwd, env, base_config, selector_present, interactive,
+        prompt_fn, bool(getattr(args, "save", False)),
+        bool(getattr(args, "force", False)),
+    )
+    return report
+
+
+def _resolve_command_config(args: argparse.Namespace, client: Any, cwd: Path,
+                            env: Dict[str, str], interactive: bool,
+                            prompt_fn: Any,
+                            issue_only: bool) -> Config:
+    try:
+        return resolve_config(
+            vars(args), cwd=cwd, env=env, require_project=not issue_only
+        )
+    except TrackWorkError as exc:
+        if exc.kind != "configuration_missing" or issue_only:
+            raise
+        if not interactive:
+            raise _missing_config_error(client, getattr(args, "owner", None)) from None
+        base_config = resolve_config(
+            vars(args), cwd=cwd, env=env, require_project=False
+        )
+        config, _setup_report = _setup_flow(
+            args, client, cwd, env, base_config, False, True, prompt_fn,
+            bool(getattr(args, "save", False)), bool(getattr(args, "force", False)),
+        )
+        return config
 
 
 def run(
@@ -577,32 +631,14 @@ def run(
     prompt_fn = input_fn or input
     interactive_mode = _is_interactive(args, active_env, interactive)
     if args.command == "setup":
-        base_config, selector_present = _load_setup_base(args, active_cwd, active_env)
-        _config, report = _setup_flow(
-            args, active_client, active_cwd, active_env, base_config,
-            selector_present, interactive_mode, prompt_fn,
-            bool(getattr(args, "save", False)), bool(getattr(args, "force", False)),
+        return _run_setup_command(
+            args, active_client, active_cwd, active_env, interactive_mode, prompt_fn
         )
-        return report
     issue_only = bool(getattr(args, "issue_only", False))
-    try:
-        config = resolve_config(
-            vars(args), cwd=active_cwd, env=active_env,
-            require_project=not issue_only,
-        )
-    except TrackWorkError as exc:
-        if exc.kind != "configuration_missing" or issue_only:
-            raise
-        if not interactive_mode:
-            raise _missing_config_error(active_client, getattr(args, "owner", None)) from None
-        base_config = resolve_config(
-            vars(args), cwd=active_cwd, env=active_env, require_project=False
-        )
-        config, _setup_report = _setup_flow(
-            args, active_client, active_cwd, active_env, base_config, False,
-            True, prompt_fn, bool(getattr(args, "save", False)),
-            bool(getattr(args, "force", False)),
-        )
+    config = _resolve_command_config(
+        args, active_client, active_cwd, active_env, interactive_mode,
+        prompt_fn, issue_only,
+    )
     specs = _prepare_specs(args, active_cwd, active_env)
     project = None if issue_only else _open_project(active_client, config)
     if args.command == "discover":
