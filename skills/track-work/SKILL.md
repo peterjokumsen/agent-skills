@@ -1,6 +1,6 @@
 ---
 name: track-work
-description: Discover a configured GitHub Project and track issue work across repositories using authenticated GitHub CLI. Applies a tracking label, maintains one agent-managed issue handover section, reconciles project fields idempotently, supports issue-only updates and reports partial synchronization failures.
+description: Discover a configured GitHub Project and track issue work across repositories using authenticated GitHub CLI. Applies a tracking label, maintains one agent-managed issue handover section, reconciles project fields idempotently, supports issue-only updates, optional private coordination issues and reports partial synchronization failures.
 ---
 
 # Track Work
@@ -27,6 +27,13 @@ assume installed absolute paths.
 - Never publish credentials, private conversation links or sensitive
   information into public issues. Project `Discussion` metadata is not copied
   into issue handover sections.
+- Optional coordination issues live in a configured private repository and use
+  a separate managed section. Never mirror all issues, infer initiative
+  membership, duplicate implementation backlogs or copy private coordination
+  identifiers, discussion links or private source details into public issues,
+  PRs, commits, fixtures or logs. Verify repository privacy, access and
+  authorization before coordination writes; fail closed on unknown visibility,
+  ambiguous matches or conflicts.
 - Never include credentials, tokens or private data in plans, output or
   commits. Config and plan files must resolve to trusted paths inside the
   working tree, repository root or user config directory; symlinks are
@@ -46,19 +53,21 @@ repository `.github/track-work.json`, global user config at
 `~/.config/track-work/config.json`), then generic defaults. Version 1 files
 strictly validate a personal or organization-owned project selector, tracking
 label, logical-to-project field mappings, lifecycle statuses, optional
-status/priority/responsible-party option lists and archive policy. Use
-`--config PATH` for an explicit trusted file. See
-[configuration.md](references/configuration.md) and
-[issue-handover.md](references/issue-handover.md) for the schema, first-use
-setup, plan format, handover markers and privacy rules.
+status/priority/responsible-party option lists, archive policy and an optional
+private coordination repository. Use `--config PATH` for an explicit trusted
+file. See [configuration.md](references/configuration.md),
+[issue-handover.md](references/issue-handover.md) and
+[coordination.md](references/coordination.md) for the schema, first-use setup,
+plan format, handover markers, coordination contract and privacy rules.
 
 When configuration is missing, run the setup command (or let an interactive
 command enter it): it discovers accessible projects and fields with
 authenticated GitHub access, asks only for choices that cannot be inferred
-safely, offers to save global user configuration and never creates or changes
-projects, fields, options or permissions. Non-interactive runs fail with
-actionable errors listing accessible projects. Check `project.ready`, mapped
-field types/options and `viewer_can_update`; report blockers instead of
+safely, offers to save global user configuration, preserves an explicitly
+configured coordination setting and never creates or changes projects, fields,
+options, permissions or coordination repositories. Non-interactive runs fail
+with actionable errors listing accessible projects. Check `project.ready`,
+mapped field types/options and `viewer_can_update`; report blockers instead of
 guessing. A read-only dry-run can plan without write permission; apply fails
 with a permission error unless the user authorizes issue-only updates.
 
@@ -122,6 +131,42 @@ conflicting project/handover values and resolution options (explicit CLI flags
 or reconcile plan keys), and requires an explicit value or agreeing records
 before retrying. Unchanged reconciliation performs no writes.
 
+## Optional coordination repository
+
+Coordination is disabled unless `coordination.repository` is configured in a
+trusted config file, environment or CLI option. Unconfigured and legacy
+configuration performs no coordination API calls. The configured repository
+must be verified private before any operation and must grant the authenticated
+user write access for apply operations.
+
+Create, adopt or update one coordination issue per explicit cross-repository
+initiative:
+
+```sh
+python3 <skill-dir>/scripts/track_work.py coordinate --dry-run \
+  --coordination-repository OWNER/PRIVATE-REPO \
+  --initiative initiative-id --coordination-status "In progress" \
+  --coordination-next-action "Implement the coordinated slice" \
+  --coordination-waiting-on "Agent" \
+  --coordination-source OWNER/REPO#123 \
+  --coordination-decisions "Keep source issues canonical"
+
+python3 <skill-dir>/scripts/track_work.py coordinate \
+  --coordination-issue OWNER/PRIVATE-REPO#45 --coordination-status "Blocked" \
+  --coordination-blockers "Waiting on a verified decision"
+```
+
+The immutable initiative identifier lives inside the single managed
+coordination section; human-authored content and prior decisions are
+preserved. Explicit adoption verifies the target repository, issue and marker.
+Repeated updates with unchanged metadata perform no writes. Coordination can
+also be requested explicitly on `update` or as a top-level `coordination`
+object in a `reconcile` plan; source/project results stay independent and
+coordination failures are reported separately. Companion skills delegate here
+only when coordination is explicitly requested or an existing association is
+verified. See [coordination.md](references/coordination.md) for the full
+contract, privacy checks, concurrency limitations and recovery steps.
+
 ## Issue-only updates and partial failures
 
 When project access or permissions are unavailable, explicitly authorize issue
@@ -179,17 +224,23 @@ not archived until its handover synchronizes. See
   skill. `monitor-pr` remains read-only by default and delegates authorized
   tracker updates after reporting evidence. `stack-pr` owns tracker updates
   across stacked implementations and preparation-only layers.
-- Always delegate shared project and issue reconciliation here rather than
-  duplicating project APIs elsewhere.
+- Companion skills delegate optional coordination creation, adoption or updates
+  here only when explicitly requested or an existing association is verified.
+  Preparation-only and read-only boundaries are preserved; never duplicate
+  coordination logic or copy private coordination details into public
+  artifacts.
+- Always delegate shared project, handover and coordination reconciliation
+  here rather than duplicating project APIs elsewhere.
 - If tracker access is unavailable or unauthorized, report the failure and
   pending changes explicitly; do not claim the project or issue was updated.
 
 ## Report
 
 Report the discovered project, dry-run status, tracking label, each issue's
-project sync action, label/handover actions, changed fields, outstanding
-blockers, warnings and any pending owner action. Exit codes are 0 for success
-(including dry-run), 2 for invalid input/config/project schema/path/privacy,
-3 for GitHub CLI/auth/permission failures and 4 for API failures or partial
+project sync action, label/handover actions, changed fields, optional
+coordination target outcome, outstanding blockers, warnings and any pending
+owner action. Exit codes are 0 for success (including dry-run), 2 for invalid
+input/config/project schema/path/privacy or coordination conflicts, 3 for
+GitHub CLI/auth/permission failures and 4 for API failures or partial
 synchronization errors. Never retry authorization failures or fabricate
 success from missing evidence.

@@ -64,6 +64,10 @@ lifecycle statuses:
 - Issues are never closed, reopened, edited outside the managed handover
   section or otherwise mutated. The script changes mapped project fields/archive
   state and the marked issue handover section.
+- Maintenance never updates, closes or mirrors optional coordination issues.
+  Coordination lifecycle is explicit through `coordinate`; unavailable
+  coordination never suppresses or hides source project/issue maintenance
+  results.
 - Re-running maintenance is idempotent; a second run performs no duplicate
   field updates, archive calls or unnecessary issue writes.
 

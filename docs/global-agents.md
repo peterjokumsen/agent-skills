@@ -167,6 +167,20 @@ Resolve actionable findings before requesting human review.
   unavailable. Report partial or failed synchronization explicitly,
   retry idempotently, and never publish private conversation links,
   credentials or sensitive information into public issues.
+- Optional private coordination repositories are explicitly opt-in through
+  `track-work` configuration kept in user-level settings outside public
+  repositories. Delegate coordination issue creation, adoption and updates to
+  `track-work`; only update an initiative when coordination is explicitly
+  requested or an existing association is verified, and never infer initiative
+  membership, mirror every issue or duplicate implementation backlogs.
+- Preserve preparation-only and read-only boundaries when companion skills
+  delegate coordination, keep one managed coordination section intact with
+  human-authored content preserved, and verify repository privacy, access and
+  authorization before coordination writes.
+- Never expose private coordination identifiers, discussion links or private
+  source details in public issues, PRs, commits, fixtures or logs. Keep source
+  project/issue results truthful and separated when coordination is unavailable
+  or partially fails, and report recovery or retry evidence explicitly.
 
 ## Safety and accountability
 

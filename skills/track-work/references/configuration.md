@@ -46,6 +46,10 @@ Configuration files use `version: 1` and strict validation:
   "archive": {
     "enabled": true,
     "days": 14
+  },
+  "coordination": {
+    "repository": "OWNER/PRIVATE-COORDINATION-REPO",
+    "label": "coordination"
   }
 }
 ```
@@ -70,12 +74,23 @@ Configuration files use `version: 1` and strict validation:
   configured lifecycle statuses.
 - `archive.enabled` and `archive.days` configure maintenance archiving. Defaults
   are enabled with a 14-day completed-item window.
+- `coordination` is optional and disabled when omitted. `coordination.repository`
+  accepts a personal or organization `OWNER/REPO` and must be verified private
+  at runtime before any coordination operation. `coordination.label` is an
+  optional valid label name applied to coordination issues; it is not used as
+  the identity mechanism. Never put private repository identifiers,
+  discussion links or personal coordination configuration in a public
+  repository. Coordination does not require any project field mapping, label
+  vocabulary or workflow assumption.
 - Unknown keys, invalid types, duplicate mappings/options, credential-like
   configuration keys, and malformed URLs fail closed.
 
 Legacy unversioned files containing only `owner`, `project`,
 `project_number`, `project_url` and/or `tracking_label` remain accepted for
-backward compatibility and are normalized to the version 1 defaults.
+backward compatibility and are normalized to the version 1 defaults. Existing
+version 1 files without `coordination` keep their previous behavior and make
+no coordination API calls. Legacy files do not accept the new coordination
+key; add `version: 1` when opting in.
 
 ### Environment and CLI overrides
 
@@ -91,13 +106,22 @@ Environment variables:
 - Option lists (comma-separated): `TRACK_WORK_STATUS_OPTIONS`,
   `TRACK_WORK_PRIORITY_OPTIONS`, `TRACK_WORK_WAITING_ON_OPTIONS`.
 - Archive: `TRACK_WORK_ARCHIVE_DAYS`, `TRACK_WORK_ARCHIVE_ENABLED`.
+- Optional coordination: `TRACK_WORK_COORDINATION_REPOSITORY`,
+  `TRACK_WORK_COORDINATION_LABEL`.
 - Non-interactive mode: `TRACK_WORK_NON_INTERACTIVE`.
 
 Corresponding CLI flags are available on commands (`--status-field`,
 `--priority-field`, `--next-action-field`, `--waiting-on-field`,
 `--discussion-field`, `--done-status`, `--backlog-status`, repeatable
 `--status-option`/`--priority-option`/`--waiting-on-option`, `--archive-days`,
-`--archive`/`--no-archive`, `--non-interactive`).
+`--archive`/`--no-archive`, `--coordination-repository`,
+`--coordination-label`, `--non-interactive`). The `coordination` object merges
+per key across layers like `fields`, `lifecycle` and `archive`, so a global
+user config can hold the private repository while a repository or environment
+layer overrides only the optional label or individually opts in with explicit
+flags. Ordinary `update`, `reconcile`, `maintain` and `discover` runs never
+call coordination APIs unless coordination is explicitly requested or included
+in the reconcile plan.
 
 Config and plan paths must resolve inside trusted roots: the working
 directory, the Git repository root if present, or the user config directory.
@@ -116,7 +140,12 @@ organization projects and their fields. It asks only for choices that cannot
 be inferred safely (project selection, missing/ambiguous field mappings or
 lifecycle options), offers to save the selected version 1 configuration to the
 global user config path, and never creates projects, changes fields/options,
-or expands permissions.
+or expands permissions. Optional coordination is never required or guessed:
+setup preserves an explicitly provided or already configured coordination
+setting in the saved configuration, and existing files without it remain
+unchanged in behavior. Configure the private coordination repository through
+global user config, environment variables or explicit flags when needed; never
+ask for or persist private references in a public repository config.
 
 Non-interactive setup requires explicit configuration and never guesses:
 
@@ -132,13 +161,16 @@ All companion skills delegate configuration discovery and validation here.
 
 ### Reproducing personal configuration on other machines
 
-Personal or private project preferences belong in the user config outside the
-repository, for example `$XDG_CONFIG_HOME/track-work/config.json`. Run setup
-interactively on each machine (optionally choosing save), or place a version 1
-file there out-of-band with restrictive permissions. Never commit credentials,
-private project mappings, personal names or user configuration to a public
-repository; only non-sensitive defaults and placeholder examples belong in
-version-controlled files.
+Personal or private project and coordination preferences belong in the user
+config outside the repository, for example
+`$XDG_CONFIG_HOME/track-work/config.json`. Run setup interactively on each
+machine (optionally choosing save), or place a version 1 file there
+out-of-band with restrictive permissions. Never commit credentials, private
+project mappings, personal names, private coordination repository identifiers,
+discussion links or user configuration to a public repository; only
+non-sensitive defaults and placeholder examples belong in version-controlled
+files. See [coordination.md](coordination.md) for the coordination contract,
+privacy boundaries, reconciliation and failure recovery.
 
 ## Required project fields
 
