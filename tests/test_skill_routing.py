@@ -200,6 +200,14 @@ class SkillRoutingTests(unittest.TestCase):
             "report partial or failed synchronization explicitly",
             "never publish private conversation links",
             "track-work",
+            "field-level reconciliation",
+            "newer timestamp win",
+            "re-read and validate current issue content",
+            "fail closed on concurrent human or agent edits",
+            "malformed handover markers",
+            "unchanged reconciliation must remain write-free",
+            "closed-not-planned",
+            "retry failed handover updates",
         ):
             self.assertIn(required, lower)
 

@@ -136,10 +136,27 @@ Resolve actionable findings before requesting human review.
   remains the visual dashboard. Use the installed `track-work` skill
   rather than duplicating project or handover logic.
 - Always identify the next action and who is responsible for it.
+- Respect field-level reconciliation: explicit plan values win; otherwise
+  preserve unspecified values and let the newer timestamp win between a
+  project field and the issue handover so stale project fields never
+  overwrite newer issue-only metadata and stale handovers never discard
+  newer intentional project edits. Fail closed on unresolved conflicts and
+  retry with an explicit value rather than guessing; unchanged
+  reconciliation must remain write-free.
+- Re-read and validate current issue content immediately before body
+  mutation. Fail closed on concurrent human or agent edits and malformed
+  handover markers, then rerun against the new content; GitHub issue updates
+  lack atomic body preconditions, so document that residual read-before-write
+  limitation instead of claiming collision-proof writes.
 - Mark work Done only after acceptance criteria are satisfied and the
   issue is closed as completed; merged PRs, green checks, open issues
   and closed-not-planned issues are not proof of completion. Restore
-  reopened work to active tracking.
+  reopened work to active tracking, keep project fields and handovers
+  consistent for completed, reopened, archived and closed-not-planned
+  items, and correct abandoned items mistakenly marked Done. Do not rely on
+  closure-driven native automation that can mark closed-not-planned work
+  Done; disable it in the project UI where possible and use maintenance to
+  correct stale states and retry failed handover updates.
 - Use explicitly authorized issue-only updates when project access is
   unavailable. Report partial or failed synchronization explicitly,
   retry idempotently, and never publish private conversation links,
