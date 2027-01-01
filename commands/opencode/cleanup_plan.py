@@ -2477,6 +2477,34 @@ def _discard_block(item, classification):
     }
 
 
+def _force_block(item, classification):
+    local_files = item["local_files"]
+    files = local_files.get("files", [])
+    eligible = (
+        local_files.get("status") == "available"
+        and bool(files)
+        and classification in ("safe_to_remove", "requires_review")
+    )
+    return {
+        "eligible": eligible,
+        "confirmation_digest": digest({
+            "kind": "force-remove-worktree",
+            "path": item["path"],
+            "worktree_fingerprint": item["fingerprint"],
+            "files": files,
+            "discard_digest": (
+                item["discard"].get("confirmation_digest")
+                if classification == "requires_review" else None
+            ),
+        }) if eligible else None,
+        "files": [record["path"] for record in files] if eligible else [],
+        "consequence": (
+            "force-removing this exact unused worktree permanently discards "
+            "the listed reviewed local files"
+        ) if eligible else None,
+    }
+
+
 class _Evaluation:
     def __init__(self, evidence, ancestry):
         self.evidence = evidence
@@ -2587,6 +2615,7 @@ class _Evaluation:
             wt, item, protection, in_use, branch_name
         ))
         item["discard"] = _discard_block(item, classification)
+        item["force"] = _force_block(item, classification)
         return item
 
     def _worktree_proof(self, branch, branch_name, reasons, details):
@@ -2951,6 +2980,14 @@ def evaluate(evidence, ancestry):
                 if item.get("classification") == "requires_review"
                 and item.get("discard", {}).get("eligible")
             ],
+            "force_worktrees": [
+                {
+                    "path": item["path"],
+                    "confirmation_digest": item["force"]["confirmation_digest"],
+                }
+                for item in worktrees_eligible
+                if item.get("force", {}).get("eligible")
+            ],
         },
     }
     plan_digest = digest(plan)
@@ -3057,18 +3094,28 @@ def _append_review_lines(lines, item):
             discard["confirmation_digest"]
         ))
         lines.append("        discard consequence: %s" % discard["consequence"])
+        force = item.get("force") or {}
+        if force.get("eligible"):
+            lines.append("        force confirmation: %s" % (
+                force["confirmation_digest"]
+            ))
 
 
 def _format_safe_worktree_line(item):
     proof = item["evidence"].get("published") or item["evidence"].get("merged")
+    force = item.get("force") or {}
+    force_suffix = (
+        " force=%s" % force["confirmation_digest"]
+        if force.get("eligible") else ""
+    )
     return (
         "    - %s [%s @ %s] classification=%s local_files=%s "
-        "reasons=%s evidence=%s fingerprint=%s" % (
+        "reasons=%s evidence=%s fingerprint=%s%s" % (
             item["path"], item.get("branch"), item.get("head"),
             item.get("classification"),
             _format_local_file_records(item.get("local_files") or {}),
             ", ".join(item["reasons"]), _proof_text(proof),
-            item["fingerprint"][:12],
+            item["fingerprint"][:12], force_suffix,
         )
     )
 
@@ -3273,8 +3320,51 @@ def _normalize_discard_approvals(plan, confirm_discard):
     return normalized
 
 
+def _normalize_force_approvals(plan, confirm_force):
+    if confirm_force is None:
+        return {}
+    if not isinstance(confirm_force, dict):
+        raise EvidenceError("force confirmation must map paths to digests")
+    by_path = {}
+    worktrees = plan.get("worktrees", {})
+    for section in ("eligible", "excluded"):
+        for item in worktrees.get(section, []):
+            if item.get("force", {}).get("eligible"):
+                by_path[_real(item["path"])] = item
+    normalized = {}
+    for raw_path, raw_digest in confirm_force.items():
+        if not isinstance(raw_path, str) or not isinstance(raw_digest, str):
+            raise EvidenceError("invalid force confirmation")
+        _validate_control_free(raw_path, "force path")
+        path = _real(raw_path)
+        if path in normalized:
+            raise EvidenceError("duplicate force confirmation path")
+        item = by_path.get(path)
+        if item is None:
+            raise EvidenceError(
+                "force confirmation does not match an unused worktree with reviewed files"
+            )
+        expected = item["force"]["confirmation_digest"]
+        if raw_digest != expected:
+            raise EvidenceError(
+                "force confirmation digest does not match exact reviewed differences"
+            )
+        normalized[path] = raw_digest
+    return normalized
+
+
+def _validate_force_approval_scope(eligible_worktrees, discards, forces):
+    eligible_paths = {_real(item["path"]) for item in eligible_worktrees}
+    for path in forces:
+        if path in eligible_paths or path in discards:
+            continue
+        raise EvidenceError(
+            "force confirmation requires approved unused worktree and discard approval when reviewed"
+        )
+
+
 def _validate_apply_confirmation(plan, confirm_plan, confirm_unused,
-                                 confirm_discard=None):
+                                 confirm_discard=None, confirm_force=None):
     if not isinstance(plan, dict) or not isinstance(plan.get("plan_digest"), str):
         raise EvidenceError("invalid plan")
     stored_digest = plan["plan_digest"]
@@ -3284,6 +3374,8 @@ def _validate_apply_confirmation(plan, confirm_plan, confirm_unused,
         raise EvidenceError("explicit confirmation of the exact plan digest is required")
     eligible_worktrees = plan.get("worktrees", {}).get("eligible", [])
     discards = _normalize_discard_approvals(plan, confirm_discard)
+    forces = _normalize_force_approvals(plan, confirm_force)
+    _validate_force_approval_scope(eligible_worktrees, discards, forces)
     approved_unused = sorted({_real(item) for item in (confirm_unused or [])})
     required_unused = sorted(
         {_real(item["path"]) for item in eligible_worktrees} | set(discards)
@@ -3294,7 +3386,7 @@ def _validate_apply_confirmation(plan, confirm_plan, confirm_unused,
         )
     return eligible_worktrees, [
         discards[path] for path in sorted(discards)
-    ]
+    ], forces
 
 
 def _new_freshness_tracker():
@@ -3428,14 +3520,22 @@ def _fresh_candidate(fresh, path, discard):
     return _find_fresh_worktree(fresh, path)
 
 
-def _matches_approval(fresh_item, approved, discard, discard_digest):
+def _matches_approval(
+    fresh_item, approved, discard, discard_digest, force_digest=None
+):
     if fresh_item is None or fresh_item["fingerprint"] != approved["fingerprint"]:
         return False
-    if not discard:
-        return True
-    planned_digest = approved.get("discard", {}).get("confirmation_digest")
-    fresh_digest = fresh_item.get("discard", {}).get("confirmation_digest")
-    return planned_digest == discard_digest and fresh_digest == discard_digest
+    if discard:
+        planned_digest = approved.get("discard", {}).get("confirmation_digest")
+        fresh_digest = fresh_item.get("discard", {}).get("confirmation_digest")
+        if planned_digest != discard_digest or fresh_digest != discard_digest:
+            return False
+    if force_digest is not None:
+        planned_force = approved.get("force", {}).get("confirmation_digest")
+        fresh_force = fresh_item.get("force", {}).get("confirmation_digest")
+        if planned_force != force_digest or fresh_force != force_digest:
+            return False
+    return True
 
 
 def _revalidated_force_candidate(context):
@@ -3457,7 +3557,7 @@ def _revalidated_force_candidate(context):
     )
     if not _matches_approval(
         fresh_item, context["approved"], context["discard"],
-        context["discard_digest"],
+        context["discard_digest"], context.get("force_digest"),
     ):
         return None, _skipped_action(
             "worktree", "path", path, "candidate-changed",
@@ -3471,20 +3571,26 @@ def _remove_worktree_once(context, fresh_item):
     approved = context["approved"]
     tracker = context["tracker"]
     executor = context["executor"]
-    result = executor.remove_worktree(fresh_item["path"])
-    tracker["last_completed"] = _utcnow()
-    forced = False
-    if (
-        result.returncode != 0
-        and DIRTY_REMOVAL_REFUSAL_RE.search((result.stderr or result.stdout))
-        and _candidate_allows_force(fresh_item, context["discard"])
-    ):
-        refreshed, skipped = _revalidated_force_candidate(context)
-        if skipped is not None:
-            return skipped, False
-        result = executor.remove_worktree(refreshed["path"], force=True)
+    direct_force = context["discard"] or context.get("force_digest") is not None
+    if direct_force:
+        result = executor.remove_worktree(fresh_item["path"], force=True)
         tracker["last_completed"] = _utcnow()
         forced = True
+    else:
+        result = executor.remove_worktree(fresh_item["path"])
+        tracker["last_completed"] = _utcnow()
+        forced = False
+        if (
+            result.returncode != 0
+            and DIRTY_REMOVAL_REFUSAL_RE.search((result.stderr or result.stdout))
+            and _candidate_allows_force(fresh_item, context["discard"])
+        ):
+            refreshed, skipped = _revalidated_force_candidate(context)
+            if skipped is not None:
+                return skipped, False
+            result = executor.remove_worktree(refreshed["path"], force=True)
+            tracker["last_completed"] = _utcnow()
+            forced = True
     if result.returncode == 0:
         action = {
             "kind": "worktree",
@@ -3508,6 +3614,7 @@ def _remove_worktree_once(context, fresh_item):
 def _apply_worktree_candidate(
     approved, repo_path, external_loader, protected_branches,
     planned_repo, executor, tracker, *, discard=False, discard_digest=None,
+    force_digest=None,
 ):
     path = _real(approved["path"])
     fresh, error, details, _external = _load_fresh_plan(
@@ -3520,7 +3627,9 @@ def _apply_worktree_candidate(
             "worktree", "path", path, "repository-identity-changed"
         ), False
     fresh_item = _fresh_candidate(fresh, path, discard)
-    if not _matches_approval(fresh_item, approved, discard, discard_digest):
+    if not _matches_approval(
+        fresh_item, approved, discard, discard_digest, force_digest
+    ):
         return _skipped_action(
             "worktree", "path", path, "candidate-changed",
             _candidate_changed_details(fresh, path, discard),
@@ -3536,6 +3645,7 @@ def _apply_worktree_candidate(
         "planned_repo": planned_repo,
         "discard": discard,
         "discard_digest": discard_digest,
+        "force_digest": force_digest,
     }
     return _remove_worktree_once(context, fresh_item)
 
@@ -3601,20 +3711,24 @@ def _apply_branch_candidate(
     }, True
 
 
-def _apply_worktree_entries(entries, context, selected, discard=False):
+def _apply_worktree_entries(
+    entries, context, selected, forces, discard=False
+):
     actions = []
     for entry in entries:
         if discard:
             approved, discard_digest = entry["item"], entry["digest"]
         else:
             approved, discard_digest = entry, None
-        if selected is not None and _real(approved["path"]) not in selected:
+        path = _real(approved["path"])
+        if selected is not None and path not in selected:
             continue
         action, _attempted = _apply_worktree_candidate(
             approved, context["repo_path"], context["external_loader"],
             context["protected_branches"], context["planned_repo"],
             context["executor"], context["tracker"],
             discard=discard, discard_digest=discard_digest,
+            force_digest=forces.get(path),
         )
         actions.append(action)
     return actions
@@ -3635,10 +3749,13 @@ def _apply_branch_entries(entries, context, selected):
 
 
 def apply_plan(plan, *, confirm_plan, confirm_unused, confirm_discard=None,
-               repo_path, external_loader, protected_branches=None,
-               executor=None, only_worktree=None, only_branch=None):
-    eligible_worktrees, discard_candidates = _validate_apply_confirmation(
-        plan, confirm_plan, confirm_unused, confirm_discard
+               confirm_force=None, repo_path, external_loader,
+               protected_branches=None, executor=None, only_worktree=None,
+               only_branch=None):
+    eligible_worktrees, discard_candidates, forces = (
+        _validate_apply_confirmation(
+            plan, confirm_plan, confirm_unused, confirm_discard, confirm_force
+        )
     )
     planned_repo = plan.get("repository", {})
     context = {
@@ -3664,10 +3781,11 @@ def apply_plan(plan, *, confirm_plan, confirm_unused, confirm_discard=None,
     else:
         selected_branches = None
     actions = _apply_worktree_entries(
-        eligible_worktrees, context, selected_worktrees
+        eligible_worktrees, context, selected_worktrees, forces
     )
     actions.extend(_apply_worktree_entries(
-        discard_candidates, context, selected_worktrees, discard=True
+        discard_candidates, context, selected_worktrees, forces,
+        discard=True,
     ))
     actions.extend(_apply_branch_entries(
         plan.get("branches", {}).get("eligible", []),
@@ -3779,20 +3897,28 @@ def _plan_command(args, allowed_roots):
     return 0
 
 
-def _parse_discard_cli_approvals(values):
+def _parse_path_digest_cli(values, option):
     approvals = {}
     for value in values or []:
         if "=" not in value:
-            raise EvidenceError("--confirm-discard requires PATH=DIGEST")
+            raise EvidenceError("%s requires PATH=DIGEST" % option)
         raw_path, _separator, confirmation_digest = value.rpartition("=")
         if not raw_path or not re.fullmatch(r"[0-9a-f]{64}", confirmation_digest):
-            raise EvidenceError("--confirm-discard requires PATH=DIGEST")
-        _validate_control_free(raw_path, "discard path")
+            raise EvidenceError("%s requires PATH=DIGEST" % option)
+        _validate_control_free(raw_path, option + " path")
         path = _real(raw_path)
         if path in approvals:
-            raise EvidenceError("duplicate --confirm-discard path")
+            raise EvidenceError("duplicate %s path" % option)
         approvals[path] = confirmation_digest
     return approvals
+
+
+def _parse_discard_cli_approvals(values):
+    return _parse_path_digest_cli(values, "--confirm-discard")
+
+
+def _parse_force_cli_approvals(values):
+    return _parse_path_digest_cli(values, "--confirm-force")
 
 
 def _apply_command(args, allowed_roots):
@@ -3812,6 +3938,7 @@ def _apply_command(args, allowed_roots):
         confirm_plan=args.confirm_plan,
         confirm_unused=args.confirm_unused,
         confirm_discard=_parse_discard_cli_approvals(args.confirm_discard),
+        confirm_force=_parse_force_cli_approvals(args.confirm_force),
         repo_path=selected_repo,
         external_loader=external_loader,
         protected_branches=args.protected_branch,
@@ -3844,6 +3971,11 @@ def main(argv=None):
         "--confirm-discard", action="append", default=[],
         metavar="PATH=DIGEST",
         help="explicitly discard exact reviewed differences for one unused worktree",
+    )
+    apply_cmd.add_argument(
+        "--confirm-force", "--force-worktree", dest="confirm_force",
+        action="append", default=[], metavar="PATH=DIGEST",
+        help="explicitly force-remove one approved unused worktree and its exact local files",
     )
     apply_cmd.add_argument("--protected-branch", action="append", default=[])
     apply_cmd.add_argument("--only-worktree", action="append", default=[])

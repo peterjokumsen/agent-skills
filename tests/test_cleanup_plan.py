@@ -1809,10 +1809,12 @@ class CleanupLocalFilesTests(unittest.TestCase):
         self.assertFalse(path.exists())
 
     def test_unexpected_git_refusal_is_not_forced(self):
+        self.ignore_and_push("ignored/")
         path, _ = self.f.add_clean_pushed_worktree("feature")
-        self.f.write("unique.txt", "unique\n", path)
+        self.f.write("ignored/same.txt", "same\n", self.f.work)
+        self.f.write("ignored/same.txt", "same\n", path)
         plan = self.plan()
-        item = find_worktree(plan, path, "excluded")
+        self.assertIsNotNone(find_worktree(plan, path, "eligible"))
 
         class RefusingExecutor:
             def __init__(self):
@@ -1833,9 +1835,6 @@ class CleanupLocalFilesTests(unittest.TestCase):
             plan,
             confirm_plan=plan["plan_digest"],
             confirm_unused=[str(path)],
-            confirm_discard={
-                os.path.realpath(str(path)): item["discard"]["confirmation_digest"]
-            },
             repo_path=self.f.work,
             external_loader=lambda: self.f.external(),
             executor=executor,
@@ -1844,6 +1843,292 @@ class CleanupLocalFilesTests(unittest.TestCase):
         self.assertFalse(executor.calls[0][1])
         self.assertEqual(result["actions"][0]["status"], "retained")
         self.assertTrue(path.exists())
+
+
+class CleanupCliEndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = GitFixture(self)
+        self.f = self.fixture
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            ["python3", str(PLANNER_PATH), *map(str, args)],
+            cwd=str(self.f.base),
+            capture_output=True,
+            text=True,
+        )
+
+    def evidence_file(self, name, **overrides):
+        path = self.f.base / (name + ".json")
+        path.write_text(
+            json.dumps(self.f.external(**overrides)), encoding="utf-8"
+        )
+        return path
+
+    def plan_cli(self, name, **overrides):
+        evidence = self.evidence_file(name + "-evidence", **overrides)
+        plan_path = self.f.base / (name + "-plan.json")
+        result = self.run_cli(
+            "plan", "--repo", self.f.work,
+            "--external-evidence", evidence,
+            "--output", plan_path, "--format", "json",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout), plan_path
+
+    def apply_cli(self, name, plan_path, plan_digest, *extra, **overrides):
+        evidence = self.evidence_file(name + "-apply-evidence", **overrides)
+        result = self.run_cli(
+            "apply", "--repo", self.f.work,
+            "--plan", plan_path,
+            "--external-evidence", evidence,
+            "--confirm-plan", plan_digest,
+            *extra,
+            "--format", "json",
+        )
+        return result, evidence
+
+    def branch_names(self):
+        return set(
+            self.f.git("branch", "--format=%(refname:short)", cwd=self.f.work)
+            .splitlines()
+        )
+
+    def test_cli_cache_only_worktree_is_removed_normally(self):
+        self.f.write(".gitignore", "__pycache__/\n", self.f.work)
+        self.f.commit("ignore bytecode", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+        path, _ = self.f.add_clean_pushed_worktree("cache-target")
+        cache = path / "__pycache__" / "module.cpython-312.pyc"
+        cache.parent.mkdir()
+        cache.write_bytes(python_bytecode_bytes())
+        self.f.git(
+            "branch", "unrelated-branch", self.f.branch_tip("main"),
+            cwd=self.f.work,
+        )
+        plan, plan_path = self.plan_cli("cache")
+        item = find_worktree(plan, path, "eligible")
+        self.assertEqual(item["classification"], "safe_to_remove")
+        result, _evidence = self.apply_cli(
+            "cache", plan_path, plan["plan_digest"],
+            "--confirm-unused", str(path),
+            "--only-worktree", str(path),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = json.loads(result.stdout)["actions"]
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["status"], "removed")
+        self.assertNotIn("forced", actions[0])
+        self.assertFalse(path.exists())
+        self.assertTrue((self.f.work / "README.md").exists())
+        self.assertIn("cache-target", self.branch_names())
+        self.assertIn("unrelated-branch", self.branch_names())
+        self.assertNotIn(
+            str(path), self.f.git("worktree", "list", "--porcelain", cwd=self.f.work)
+        )
+
+    def test_cli_force_approved_safe_dirty_worktree_is_removed_directly(self):
+        target, _ = self.f.add_clean_pushed_worktree("safe-target")
+        other, _ = self.f.add_clean_pushed_worktree("other")
+        self.f.write("other-unique.txt", "keep other data\n", other)
+        self.f.write("README.md", "main version\n", self.f.work)
+        self.f.commit("main version", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+        self.f.write("README.md", "main version\n", target)
+        self.f.git(
+            "branch", "unrelated-branch", self.f.branch_tip("main"),
+            cwd=self.f.work,
+        )
+        target_tip = self.f.remote_tip("safe-target")
+        plan, plan_path = self.plan_cli("safe-force")
+        item = find_worktree(plan, target, "eligible")
+        self.assertTrue(item["force"]["eligible"])
+        force_digest = item["force"]["confirmation_digest"]
+        bad_result, _bad_evidence = self.apply_cli(
+            "safe-force", plan_path, plan["plan_digest"],
+            "--confirm-unused", str(target),
+            "--confirm-force", "%s=%s" % (target, "0" * 64),
+            "--only-worktree", str(target),
+        )
+        self.assertNotEqual(bad_result.returncode, 0)
+        self.assertIn("force confirmation digest", bad_result.stderr)
+        self.assertTrue(target.exists())
+        result, _evidence = self.apply_cli(
+            "safe-force", plan_path, plan["plan_digest"],
+            "--confirm-unused", str(target),
+            "--confirm-force", "%s=%s" % (target, force_digest),
+            "--only-worktree", str(target),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = json.loads(result.stdout)["actions"]
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["status"], "removed")
+        self.assertTrue(actions[0].get("forced"))
+        self.assertFalse(target.exists())
+        self.assertTrue(other.exists())
+        self.assertEqual(
+            (other / "other-unique.txt").read_text(encoding="utf-8"),
+            "keep other data\n",
+        )
+        self.assertIn("unrelated-branch", self.branch_names())
+        self.assertIn("safe-target", self.branch_names())
+        self.assertEqual(self.f.remote_tip("safe-target"), target_tip)
+        self.assertEqual(
+            (self.f.work / "README.md").read_text(encoding="utf-8"),
+            "main version\n",
+        )
+
+    def test_cli_discard_approved_dirty_worktree_is_removed_without_unrelated_changes(self):
+        target, _ = self.f.add_clean_pushed_worktree("dirty-target")
+        other, _ = self.f.add_clean_pushed_worktree("other")
+        self.f.write("unique.txt", "unique target data\n", target)
+        self.f.write("other-unique.txt", "keep other data\n", other)
+        self.f.git(
+            "branch", "unrelated-branch", self.f.branch_tip("main"),
+            cwd=self.f.work,
+        )
+        target_tip = self.f.remote_tip("dirty-target")
+        plan, plan_path = self.plan_cli("discard")
+        item = find_worktree(plan, target, "excluded")
+        self.assertEqual(item["classification"], "requires_review")
+        discard_digest = item["discard"]["confirmation_digest"]
+        result, _evidence = self.apply_cli(
+            "discard", plan_path, plan["plan_digest"],
+            "--confirm-unused", str(target),
+            "--confirm-discard", "%s=%s" % (target, discard_digest),
+            "--only-worktree", str(target),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = json.loads(result.stdout)["actions"]
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["status"], "removed")
+        self.assertTrue(actions[0].get("forced"))
+        self.assertFalse(target.exists())
+        self.assertTrue(other.exists())
+        self.assertEqual(
+            (other / "other-unique.txt").read_text(encoding="utf-8"),
+            "keep other data\n",
+        )
+        self.assertIn("unrelated-branch", self.branch_names())
+        self.assertIn("dirty-target", self.branch_names())
+        self.assertEqual(self.f.remote_tip("dirty-target"), target_tip)
+
+    def test_cli_missing_approval_prevents_removal(self):
+        target, _ = self.f.add_clean_pushed_worktree("dirty-target")
+        self.f.write("unique.txt", "unique target data\n", target)
+        plan, plan_path = self.plan_cli("missing-approval")
+        result, _evidence = self.apply_cli(
+            "missing-approval", plan_path, plan["plan_digest"],
+            "--confirm-unused", str(target),
+            "--only-worktree", str(target),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("confirmed unused", result.stderr)
+        self.assertTrue(target.exists())
+        self.assertEqual(
+            (target / "unique.txt").read_text(encoding="utf-8"),
+            "unique target data\n",
+        )
+
+    def test_cli_missing_force_approval_prevents_dirty_safe_removal(self):
+        target, _ = self.f.add_clean_pushed_worktree("safe-target")
+        self.f.write("README.md", "main version\n", self.f.work)
+        self.f.commit("main version", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+        self.f.write("README.md", "main version\n", target)
+        plan, plan_path = self.plan_cli("missing-force")
+        item = find_worktree(plan, target, "eligible")
+        self.assertTrue(item["force"]["eligible"])
+        result, _evidence = self.apply_cli(
+            "missing-force", plan_path, plan["plan_digest"],
+            "--confirm-unused", str(target),
+            "--only-worktree", str(target),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = json.loads(result.stdout)["actions"]
+        self.assertEqual(actions[0]["status"], "skipped")
+        self.assertEqual(actions[0]["reason"], "stale-evidence-reused")
+        self.assertTrue(target.exists())
+        self.assertEqual(
+            (target / "README.md").read_text(encoding="utf-8"),
+            "main version\n",
+        )
+
+    def test_cli_stale_evidence_prevents_removal(self):
+        target, _ = self.f.add_clean_pushed_worktree("dirty-target")
+        self.f.write("unique.txt", "unique target data\n", target)
+        plan, plan_path = self.plan_cli("stale")
+        item = find_worktree(plan, target, "excluded")
+        old_captured = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(minutes=10)
+        ).isoformat().replace("+00:00", "Z")
+        result, _evidence = self.apply_cli(
+            "stale", plan_path, plan["plan_digest"],
+            "--confirm-unused", str(target),
+            "--confirm-discard", "%s=%s" % (
+                target, item["discard"]["confirmation_digest"]
+            ),
+            "--only-worktree", str(target),
+            freshness=self.f.freshness(
+                captured_at=old_captured, nonce="stale-cli-nonce"
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = json.loads(result.stdout)["actions"]
+        self.assertEqual(actions[0]["status"], "skipped")
+        self.assertEqual(actions[0]["reason"], "stale-evidence")
+        self.assertTrue(target.exists())
+        self.assertTrue((target / "unique.txt").exists())
+
+    def test_cli_changed_file_prevents_removal(self):
+        target, _ = self.f.add_clean_pushed_worktree("dirty-target")
+        self.f.write("unique.txt", "before approval\n", target)
+        plan, plan_path = self.plan_cli("changed")
+        item = find_worktree(plan, target, "excluded")
+        self.f.write("unique.txt", "changed after approval\n", target)
+        result, _evidence = self.apply_cli(
+            "changed", plan_path, plan["plan_digest"],
+            "--confirm-unused", str(target),
+            "--confirm-discard", "%s=%s" % (
+                target, item["discard"]["confirmation_digest"]
+            ),
+            "--only-worktree", str(target),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = json.loads(result.stdout)["actions"]
+        self.assertEqual(actions[0]["status"], "skipped")
+        self.assertEqual(actions[0]["reason"], "candidate-changed")
+        self.assertTrue(target.exists())
+        self.assertEqual(
+            (target / "unique.txt").read_text(encoding="utf-8"),
+            "changed after approval\n",
+        )
+
+    def test_cli_active_session_prevents_removal(self):
+        target, _ = self.f.add_clean_pushed_worktree("dirty-target")
+        self.f.write("unique.txt", "unique target data\n", target)
+        plan, plan_path = self.plan_cli("active")
+        item = find_worktree(plan, target, "excluded")
+        result, _evidence = self.apply_cli(
+            "active", plan_path, plan["plan_digest"],
+            "--confirm-unused", str(target),
+            "--confirm-discard", "%s=%s" % (
+                target, item["discard"]["confirmation_digest"]
+            ),
+            "--only-worktree", str(target),
+            in_use_worktrees=[str(target)],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = json.loads(result.stdout)["actions"]
+        self.assertEqual(actions[0]["status"], "skipped")
+        self.assertEqual(actions[0]["reason"], "candidate-changed")
+        self.assertIn("active-session", actions[0]["details"]["reasons"])
+        self.assertTrue(target.exists())
+        self.assertEqual(
+            (target / "unique.txt").read_text(encoding="utf-8"),
+            "unique target data\n",
+        )
 
 
 class CleanupHelperTests(unittest.TestCase):
