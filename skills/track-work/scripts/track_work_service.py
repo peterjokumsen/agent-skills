@@ -481,14 +481,24 @@ def _maintenance_metadata(existing: Optional[Handover],
     }
 
 
-def _validate_publication(issue: IssueInfo, metadata: Dict[str, str]) -> None:
+def _coordination_forbidden_tokens(config: Optional[Config]) -> List[str]:
+    tokens = ["<!-- track-work:coordination"]
+    if config is not None and config.coordination_repository:
+        tokens.append(config.coordination_repository)
+    return tokens
+
+
+def _validate_publication(issue: IssueInfo, metadata: Dict[str, str],
+                          config: Optional[Config] = None) -> None:
     fields = [
         ("Status", metadata["status"]), ("Next action", metadata["next_action"]),
         ("Waiting on", metadata["waiting_on"]),
         ("Related issues and PRs", metadata["related"]),
         ("Outstanding findings or blockers", metadata["blockers"]),
     ]
-    validate_issue_publication(not issue.repo_private, fields)
+    validate_issue_publication(
+        not issue.repo_private, fields, _coordination_forbidden_tokens(config)
+    )
 
 
 def _same_handover(existing: Handover, metadata: Dict[str, str]) -> bool:
@@ -518,7 +528,7 @@ def _plan_issue_sync(issue: IssueInfo, existing: Optional[Handover], spec: ItemS
                      shared: Dict[str, Optional[str]], config: Config,
                      now: datetime) -> Dict[str, Any]:
     metadata = _handover_metadata(spec, existing, shared)
-    _validate_publication(issue, metadata)
+    _validate_publication(issue, metadata, config)
     block, timestamp, changed_section = _build_handover_block(existing, metadata, now)
     body = issue.body
     if changed_section:
@@ -880,6 +890,10 @@ def discover_project(project: Project, config: Config) -> Dict[str, Any]:
                 "enabled": config.archive_enabled,
                 "days": config.archive_days,
             },
+            "coordination": {
+                "repository": config.coordination_repository,
+                "label": config.coordination_label,
+            },
         },
         "project": {
             **_project_summary(project), "public": project.public,
@@ -1048,9 +1062,10 @@ def _maintain_item(client: Any, config: Config, project: Project, item: ProjectI
 def _maintenance_handover_plan(
     issue: IssueInfo, existing: Optional[Handover],
     shared: Dict[str, Optional[str]], now: datetime,
+    config: Optional[Config] = None,
 ) -> Tuple[Optional[str], bool]:
     metadata = _maintenance_metadata(existing, shared)
-    _validate_publication(issue, metadata)
+    _validate_publication(issue, metadata, config)
     block, _timestamp, changed_section = _build_handover_block(existing, metadata, now)
     if not changed_section:
         return None, False
@@ -1131,7 +1146,7 @@ def _plan_open_item(config: Config, project: Project, item: ProjectItem,
     desired = _desired_project_fields_from_shared(shared)
     _validate_project_fields(config, project, desired)
     new_body, handover_changed = _maintenance_handover_plan(
-        issue, existing, shared, now
+        issue, existing, shared, now, config
     )
     return {
         "needs_unarchive": item.archived,
@@ -1277,7 +1292,7 @@ def _maintain_not_planned_item(
     changes = _project_changes(config, project, item, desired_existing)
     _validate_project_fields(config, project, desired_existing)
     new_body, handover_changed = _maintenance_handover_plan(
-        issue, existing, shared, now
+        issue, existing, shared, now, config
     )
     if not changes and not handover_changed:
         return [_maintain_result(item, "skipped", "closed_not_planned")]
@@ -1364,7 +1379,7 @@ def _maintain_closed_completed(
     desired = _desired_project_fields_from_shared(shared)
     _validate_project_fields(config, project, desired)
     new_body, handover_changed = _maintenance_handover_plan(
-        issue, existing, shared, now
+        issue, existing, shared, now, config
     )
     changes = _project_changes(config, project, item, desired)
     if not changes and not handover_changed:

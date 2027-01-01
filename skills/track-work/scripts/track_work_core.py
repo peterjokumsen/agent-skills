@@ -15,6 +15,11 @@ DEFAULT_ARCHIVE_DAYS = 14
 DEFAULT_TRACKING_LABEL = "work-tracked"
 DEFAULT_DONE_STATUS = "Done"
 DEFAULT_BACKLOG_STATUS = "Backlog"
+COORDINATION_START = "<!-- track-work:coordination:start -->"
+COORDINATION_END = "<!-- track-work:coordination:end -->"
+COORDINATION_HEADING = "## Agent-managed coordination"
+COORDINATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SOURCE_REF_SHORT = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+#[1-9]\d*$")
 FIELD_KEYS = ("status", "priority", "next_action", "waiting_on", "discussion")
 DEFAULT_FIELDS = {
     "status": "Status",
@@ -98,6 +103,14 @@ class Config:
     archive_days: int = DEFAULT_ARCHIVE_DAYS
     archive_enabled: bool = True
     version: int = CONFIG_VERSION
+    coordination_repository: Optional[str] = None
+    coordination_label: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class RepositoryGuard:
+    repository: str
+    repository_id: str
 
 
 @dataclass
@@ -286,7 +299,7 @@ LEGACY_CONFIG_KEYS = {
 V1_CONFIG_KEYS = {
     "version", "owner", "project", "project_number", "project_url",
     "tracking_label", "fields", "lifecycle", "status_options",
-    "priority_options", "waiting_on_options", "archive",
+    "priority_options", "waiting_on_options", "archive", "coordination",
 }
 
 
@@ -371,6 +384,31 @@ def _validate_archive(value: Any) -> Dict[str, Any]:
     return result
 
 
+def _validate_coordination(value: Any) -> Dict[str, Any]:
+    if not isinstance(value, dict):
+        raise TrackWorkError("config_invalid", "coordination must be an object", 2)
+    allowed = {"repository", "label"}
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise TrackWorkError(
+            "config_invalid", f"Unknown coordination config key(s): {', '.join(unknown)}", 2
+        )
+    result: Dict[str, Any] = {}
+    if "repository" in value:
+        repository = _validate_nonempty_text(
+            value["repository"], "coordination.repository"
+        )
+        if not REPO.fullmatch(repository):
+            raise TrackWorkError(
+                "config_invalid",
+                "coordination.repository must be OWNER/REPO", 2,
+            )
+        result["repository"] = repository
+    if "label" in value:
+        result["label"] = _validate_label_name(value["label"])
+    return result
+
+
 def _validate_schema_keys(data: Dict[str, Any]) -> None:
     if "version" not in data:
         unknown = sorted(set(data) - LEGACY_CONFIG_KEYS)
@@ -410,6 +448,8 @@ def _validate_layer_entry(key: str, value: Any) -> Any:
         return _validate_string_list(value, key)
     if key == "archive":
         return _validate_archive(value)
+    if key == "coordination":
+        return _validate_coordination(value)
     raise TrackWorkError("config_invalid", f"Unknown config key: {key}", 2)
 
 
@@ -443,7 +483,7 @@ def _merge_layer(merged: Dict[str, Any], data: Dict[str, Any], source: str,
         for key in SELECTOR_KEYS:
             merged.pop(key, None)
     for key, value in data.items():
-        if key in ("fields", "lifecycle", "archive") and isinstance(value, dict):
+        if key in ("fields", "lifecycle", "archive", "coordination") and isinstance(value, dict):
             target = merged.get(key)
             target = dict(target) if isinstance(target, dict) else {}
             target.update(value)
@@ -550,6 +590,15 @@ def _env_archive_layer(env: Dict[str, str]) -> Dict[str, Any]:
     return {"archive": _validate_archive(archive)} if archive else {}
 
 
+def _env_coordination_layer(env: Dict[str, str]) -> Dict[str, Any]:
+    coordination: Dict[str, Any] = {}
+    if "TRACK_WORK_COORDINATION_REPOSITORY" in env:
+        coordination["repository"] = env["TRACK_WORK_COORDINATION_REPOSITORY"]
+    if "TRACK_WORK_COORDINATION_LABEL" in env:
+        coordination["label"] = env["TRACK_WORK_COORDINATION_LABEL"]
+    return {"coordination": _validate_coordination(coordination)} if coordination else {}
+
+
 def _env_layer(env: Dict[str, str]) -> Dict[str, Any]:
     layer: Dict[str, Any] = {}
     names = {
@@ -567,16 +616,21 @@ def _env_layer(env: Dict[str, str]) -> Dict[str, Any]:
     for extra in (
         _env_fields_layer(env), _env_lifecycle_layer(env),
         _env_option_layers(env), _env_archive_layer(env),
+        _env_coordination_layer(env),
     ):
         layer.update(extra)
     return layer
 
 
-def _cli_layer(args: Dict[str, Any]) -> Dict[str, Any]:
-    layer: Dict[str, Any] = {}
-    for key in ("owner", "project", "project_number", "project_url", "tracking_label"):
-        if args.get(key) is not None:
-            layer[key] = args[key]
+def _cli_selector_layer(args: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        key: args[key]
+        for key in ("owner", "project", "project_number", "project_url", "tracking_label")
+        if args.get(key) is not None
+    }
+
+
+def _cli_fields_layer(args: Dict[str, Any]) -> Dict[str, Any]:
     field_flags = {
         "status": "status_field", "priority": "priority_field",
         "next_action": "next_action_field", "waiting_on": "waiting_on_field",
@@ -584,26 +638,53 @@ def _cli_layer(args: Dict[str, Any]) -> Dict[str, Any]:
     }
     fields = {key: args.get(flag) for key, flag in field_flags.items()
               if args.get(flag) is not None}
-    if fields:
-        layer["fields"] = _validate_fields_map(fields)
+    return {"fields": _validate_fields_map(fields)} if fields else {}
+
+
+def _cli_lifecycle_layer(args: Dict[str, Any]) -> Dict[str, Any]:
     lifecycle = {}
     if args.get("done_status") is not None:
         lifecycle["done_status"] = args.get("done_status")
     if args.get("backlog_status") is not None:
         lifecycle["backlog_status"] = args.get("backlog_status")
-    if lifecycle:
-        layer["lifecycle"] = _validate_lifecycle(lifecycle)
+    return {"lifecycle": _validate_lifecycle(lifecycle)} if lifecycle else {}
+
+
+def _cli_options_layer(args: Dict[str, Any]) -> Dict[str, Any]:
+    layer: Dict[str, Any] = {}
     for key in ("status_options", "priority_options", "waiting_on_options"):
         value = args.get(key)
         if value is not None:
             layer[key] = _validate_string_list(value, key)
+    return layer
+
+
+def _cli_archive_layer(args: Dict[str, Any]) -> Dict[str, Any]:
     archive: Dict[str, Any] = {}
     if args.get("archive_days") is not None:
         archive["days"] = args.get("archive_days")
     if args.get("archive_enabled") is not None:
         archive["enabled"] = args.get("archive_enabled")
-    if archive:
-        layer["archive"] = _validate_archive(archive)
+    return {"archive": _validate_archive(archive)} if archive else {}
+
+
+def _cli_coordination_layer(args: Dict[str, Any]) -> Dict[str, Any]:
+    coordination: Dict[str, Any] = {}
+    if args.get("coordination_repository") is not None:
+        coordination["repository"] = args.get("coordination_repository")
+    if args.get("coordination_label") is not None:
+        coordination["label"] = args.get("coordination_label")
+    return {"coordination": _validate_coordination(coordination)} if coordination else {}
+
+
+def _cli_layer(args: Dict[str, Any]) -> Dict[str, Any]:
+    layer = _cli_selector_layer(args)
+    for extra in (
+        _cli_fields_layer(args), _cli_lifecycle_layer(args),
+        _cli_options_layer(args), _cli_archive_layer(args),
+        _cli_coordination_layer(args),
+    ):
+        layer.update(extra)
     return layer
 
 
@@ -654,6 +735,7 @@ ENV_SOURCE_NAMES = {
     "priority_options": "TRACK_WORK_PRIORITY_OPTIONS",
     "waiting_on_options": "TRACK_WORK_WAITING_ON_OPTIONS",
     "archive": "TRACK_WORK_ARCHIVE",
+    "coordination": "TRACK_WORK_COORDINATION",
 }
 
 
@@ -706,6 +788,26 @@ def _resolve_archive_setting(merged: Dict[str, Any]) -> Tuple[int, bool]:
     return archive_days, archive_enabled
 
 
+def _resolve_coordination_setting(merged: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    coordination = merged.get("coordination") or {}
+    if not isinstance(coordination, dict):
+        raise TrackWorkError("config_invalid", "coordination must be an object", 2)
+    repository = coordination.get("repository")
+    label = coordination.get("label")
+    if repository is not None:
+        if not isinstance(repository, str) or not REPO.fullmatch(repository):
+            raise TrackWorkError(
+                "config_invalid",
+                "coordination.repository must be OWNER/REPO", 2,
+            )
+    if label is not None and repository is None:
+        raise TrackWorkError(
+            "config_invalid",
+            "coordination.label requires coordination.repository", 2,
+        )
+    return repository, label
+
+
 def _resolved_settings(merged: Dict[str, Any]) -> Dict[str, Any]:
     label = _validate_label_name(merged.get("tracking_label", DEFAULT_TRACKING_LABEL))
     fields = _resolve_fields_setting(merged)
@@ -731,6 +833,7 @@ def _resolved_settings(merged: Dict[str, Any]) -> Dict[str, Any]:
         merged.get("waiting_on_options", []), "waiting_on_options"
     )
     archive_days, archive_enabled = _resolve_archive_setting(merged)
+    coordination_repository, coordination_label = _resolve_coordination_setting(merged)
     return {
         "label": label, "options": {
             "fields": fields, "done_status": done_status,
@@ -740,6 +843,8 @@ def _resolved_settings(merged: Dict[str, Any]) -> Dict[str, Any]:
             "waiting_on_options": waiting_on_options,
             "archive_days": archive_days, "archive_enabled": archive_enabled,
             "version": CONFIG_VERSION,
+            "coordination_repository": coordination_repository,
+            "coordination_label": coordination_label,
         },
     }
 
@@ -870,11 +975,62 @@ def normalize_related(values: Any) -> List[str]:
     return result
 
 
-def validate_issue_publication(public: bool, fields: List[Tuple[str, str]]) -> None:
+def normalize_source_refs(values: Any) -> List[str]:
+    if not isinstance(values, list):
+        raise TrackWorkError(
+            "validation_error", "coordination sources must be a list", 2
+        )
+    result: List[str] = []
+    for raw in values:
+        if not isinstance(raw, str) or not raw.strip():
+            raise TrackWorkError(
+                "validation_error", "Coordination source reference must be non-empty", 2
+            )
+        ref = raw.strip()
+        if not (SOURCE_REF_SHORT.fullmatch(ref) or RELATED_URL.fullmatch(ref)):
+            raise TrackWorkError(
+                "validation_error",
+                "Coordination sources must be owner/repo#N or GitHub issue/PR URLs",
+                2,
+            )
+        if ref not in result:
+            result.append(ref)
+    return result
+
+
+def validate_coordination_id(value: Any) -> str:
+    if not isinstance(value, str) or not COORDINATION_ID.fullmatch(value.strip()):
+        raise TrackWorkError(
+            "validation_error",
+            "Coordination initiative ID must use letters, digits, '.', '_' or '-' "
+            "and start with a letter or digit (maximum 64 characters)",
+            2,
+        )
+    return value.strip()
+
+
+def validate_issue_publication(
+    public: bool, fields: List[Tuple[str, str]],
+    forbidden_tokens: Optional[List[str]] = None,
+) -> None:
+    tokens = [
+        token.lower() for token in (forbidden_tokens or [])
+        if isinstance(token, str) and token.strip()
+    ]
     for name, raw in fields:
         text = one_line(raw)
         _check_credentials(name, text)
         _check_links(name, text, public)
+        if public:
+            lowered = text.lower()
+            for token in tokens:
+                if token in lowered:
+                    raise TrackWorkError(
+                        "privacy_violation",
+                        f"{name} contains a private coordination reference that "
+                        "cannot be published to a public issue",
+                        2,
+                    )
 
 
 def _check_credentials(name: str, text: str) -> None:
@@ -965,7 +1121,8 @@ def _parse_plan_item(raw: Any) -> ItemSpec:
 
 
 def validate_plan_data(data: Any) -> List[ItemSpec]:
-    if not isinstance(data, dict) or set(data) - {"items"} or not isinstance(data.get("items"), list):
+    if (not isinstance(data, dict) or set(data) - {"items", "coordination"}
+            or not isinstance(data.get("items"), list)):
         raise TrackWorkError("invalid_plan", "Plan must be an object with an items array", 2)
     specs = [_parse_plan_item(item) for item in data["items"]]
     seen = set()
@@ -976,21 +1133,28 @@ def validate_plan_data(data: Any) -> List[ItemSpec]:
     return specs
 
 
-def load_plan_file(path: str, roots: List[Path], cwd: Optional[Path] = None) -> List[ItemSpec]:
+def load_plan_document(path: str, roots: List[Path],
+                       cwd: Optional[Path] = None) -> Any:
     if path == "-":
-        return _load_plan_stdin(sys.stdin.read())
-    data = read_json_file(path, roots, MAX_PLAN_BYTES, "invalid_plan", cwd)
-    return validate_plan_data(data)
+        return _load_plan_stdin_document(sys.stdin.read())
+    return read_json_file(path, roots, MAX_PLAN_BYTES, "invalid_plan", cwd)
 
 
-def _load_plan_stdin(raw: str) -> List[ItemSpec]:
+def load_plan_file(path: str, roots: List[Path], cwd: Optional[Path] = None) -> List[ItemSpec]:
+    return validate_plan_data(load_plan_document(path, roots, cwd))
+
+
+def _load_plan_stdin_document(raw: str) -> Any:
     if len(raw.encode("utf-8")) > MAX_PLAN_BYTES:
         raise TrackWorkError("invalid_plan", "Plan input exceeds size limit", 2)
     try:
-        data = json.loads(raw)
+        return json.loads(raw)
     except ValueError:
         raise TrackWorkError("invalid_plan", "Malformed JSON plan", 2) from None
-    return validate_plan_data(data)
+
+
+def _load_plan_stdin(raw: str) -> List[ItemSpec]:
+    return validate_plan_data(_load_plan_stdin_document(raw))
 
 
 def parse_handover(body: str) -> Optional[Handover]:

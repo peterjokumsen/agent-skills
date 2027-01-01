@@ -6,7 +6,33 @@ from typing import Any, Dict, List, Optional
 
 from track_work_core import (
     FieldOption, IssueInfo, IssueRef, Project, ProjectField, ProjectItem,
-    TrackWorkError, safe_text,
+    RepositoryGuard, TrackWorkError, safe_text,
+)
+
+REPOSITORY_QUERY = """
+query($owner:String!,$name:String!){
+  repository(owner:$owner,name:$name){
+    id nameWithOwner isPrivate viewerPermission
+  }
+}
+"""
+REPOSITORY_LABEL_QUERY = (
+    "query($owner:String!,$name:String!,$label:String!){repository(owner:$owner,name:$name){"
+    "id nameWithOwner isPrivate viewerPermission label(name:$label){id name}}}"
+)
+REPOSITORY_CAN_WRITE = {"ADMIN", "MAINTAIN", "WRITE"}
+REPOSITORY_ISSUES_QUERY = (
+    "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){"
+    "id nameWithOwner isPrivate viewerPermission "
+    "issues(first:100,after:$after,states:[OPEN,CLOSED]){"
+    "pageInfo{hasNextPage endCursor}nodes{"
+    "id number title url state stateReason closed closedAt body "
+    "labels(first:100){nodes{name}} repository{id nameWithOwner isPrivate}}}}}"
+)
+CREATE_ISSUE_MUTATION = (
+    "mutation($input:CreateIssueInput!){createIssue(input:$input){issue{"
+    "id number title url state stateReason closed closedAt body "
+    "labels(first:100){nodes{name}} repository{id nameWithOwner isPrivate}}}}"
 )
 
 PROJECT_FIELDS_QUERY = """
@@ -394,6 +420,10 @@ class GhClient:
         issue = (repo_node or {}).get("issue") if isinstance(repo_node, dict) else None
         if not isinstance(issue, dict):
             raise TrackWorkError("issue_not_found", f"Issue not found: {ref.key}", 2)
+        return GhClient._parse_issue_node(issue, ref)
+
+    @staticmethod
+    def _parse_issue_node(issue: Dict[str, Any], ref: IssueRef) -> IssueInfo:
         repository = issue.get("repository") or {}
         if repository.get("nameWithOwner") != ref.repo:
             raise TrackWorkError("malformed_response", "Issue repository mismatch", 4)
@@ -411,6 +441,180 @@ class GhClient:
             repo_private=bool(repository.get("isPrivate")),
             body=str(issue.get("body") or ""), labels=labels,
         )
+
+    def get_repository(self, repo: str) -> Dict[str, Any]:
+        if "/" not in repo:
+            raise TrackWorkError("validation_error", "Invalid repository (expected owner/repo)", 2)
+        owner, name = repo.split("/", 1)
+        try:
+            data = self.graphql(REPOSITORY_QUERY, {"owner": owner, "name": name})
+        except TrackWorkError as exc:
+            if exc.kind == "not_found":
+                raise TrackWorkError("repo_not_found", f"Repository not found: {repo}", 2) from None
+            raise
+        repository = data.get("repository")
+        if not isinstance(repository, dict):
+            raise TrackWorkError("repo_not_found", f"Repository not found: {repo}", 2)
+        if repository.get("nameWithOwner") != repo:
+            raise TrackWorkError("malformed_response", "Repository identity mismatch", 4)
+        return repository
+
+    @staticmethod
+    def _repository_identity_id(repository: Any, repo: str) -> str:
+        if not isinstance(repository, dict):
+            raise TrackWorkError("malformed_response", "Repository response is malformed", 4)
+        repository_id = repository.get("id")
+        if not isinstance(repository_id, str) or not repository_id.strip():
+            raise TrackWorkError(
+                "validation_error", "Repository identity is missing", 2
+            )
+        if repository.get("nameWithOwner") != repo:
+            raise TrackWorkError(
+                "validation_error", "Repository identity mismatch", 2
+            )
+        return repository_id
+
+    @staticmethod
+    def _validate_repository_guard(
+        repo: str, repository_id: str,
+        repository_guard: Optional[RepositoryGuard],
+        expected_repository_id: Optional[str],
+    ) -> None:
+        expected_id = expected_repository_id
+        if repository_guard is not None:
+            if (repository_guard.repository != repo
+                    or repository_guard.repository_id != repository_id):
+                raise TrackWorkError(
+                    "validation_error", "Repository identity changed before mutation", 2
+                )
+            expected_id = repository_guard.repository_id
+        if expected_id is not None and repository_id != expected_id:
+            raise TrackWorkError(
+                "validation_error", "Repository identity changed before operation", 2
+            )
+
+    @staticmethod
+    def _require_private_repository(repository: Dict[str, Any]) -> None:
+        if "isPrivate" not in repository or repository.get("isPrivate") is not True:
+            raise TrackWorkError(
+                "privacy_violation",
+                "Coordination repository must be verified private before mutation",
+                2,
+            )
+
+    @staticmethod
+    def _require_write_repository(repository: Dict[str, Any]) -> None:
+        permission = str(repository.get("viewerPermission") or "").upper()
+        if permission not in REPOSITORY_CAN_WRITE:
+            raise TrackWorkError(
+                "permission_denied",
+                "Authenticated user cannot write to the coordination repository",
+                3,
+            )
+
+    @classmethod
+    def _validate_repository_evidence(
+        cls, repository: Any, repo: str,
+        repository_guard: Optional[RepositoryGuard] = None,
+        expected_repository_id: Optional[str] = None,
+        require_private: bool = False,
+        require_write: bool = False,
+    ) -> str:
+        repository_id = cls._repository_identity_id(repository, repo)
+        cls._validate_repository_guard(
+            repo, repository_id, repository_guard, expected_repository_id
+        )
+        guarded = repository_guard is not None
+        if require_private or guarded:
+            cls._require_private_repository(repository)
+        if require_write or guarded:
+            cls._require_write_repository(repository)
+        return repository_id
+
+    def _verified_repository_id(
+        self, repo: str, repository_guard: Optional[RepositoryGuard] = None,
+        require_private: bool = False, require_write: bool = False,
+    ) -> str:
+        repository = self.get_repository(repo)
+        return self._validate_repository_evidence(
+            repository, repo, repository_guard=repository_guard,
+            require_private=require_private, require_write=require_write,
+        )
+
+    def _repository_issues_page(
+        self, data: Dict[str, Any], repo: str,
+        expected_repository_id: Optional[str] = None,
+    ) -> tuple:
+        repository = data.get("repository")
+        if not isinstance(repository, dict):
+            raise TrackWorkError("repo_not_found", f"Repository not found: {repo}", 2)
+        self._validate_repository_evidence(
+            repository, repo, expected_repository_id=expected_repository_id,
+            require_private=expected_repository_id is not None,
+        )
+        connection = repository.get("issues") or {}
+        nodes = connection.get("nodes")
+        if not isinstance(nodes, list):
+            raise TrackWorkError("malformed_response", "Invalid repository issue list", 4)
+        issues: List[IssueInfo] = []
+        for node in nodes:
+            if not isinstance(node, dict) or not node.get("number"):
+                raise TrackWorkError(
+                    "malformed_response", "Invalid repository issue entry", 4
+                )
+            ref = IssueRef(repo, int(node["number"]))
+            issues.append(self._parse_issue_node(node, ref))
+        return issues, connection.get("pageInfo") or {}
+
+    def list_repo_issues(self, repo: str,
+                         expected_repository_id: Optional[str] = None) -> List[IssueInfo]:
+        if "/" not in repo:
+            raise TrackWorkError("validation_error", "Invalid repository (expected owner/repo)", 2)
+        owner, name = repo.split("/", 1)
+        issues: List[IssueInfo] = []
+        after = None
+        while True:
+            data = self.graphql(
+                REPOSITORY_ISSUES_QUERY,
+                {"owner": owner, "name": name, "after": after},
+            )
+            page_issues, page = self._repository_issues_page(
+                data, repo, expected_repository_id=expected_repository_id
+            )
+            issues.extend(page_issues)
+            if not page.get("hasNextPage"):
+                return issues
+            after = page.get("endCursor")
+            if not after:
+                raise TrackWorkError("malformed_response", "Missing issue pagination cursor", 4)
+
+    def create_issue(self, repo: str, title: str, body: str,
+                     label_ids: Optional[List[str]] = None,
+                     repository_guard: Optional[RepositoryGuard] = None) -> IssueInfo:
+        repo_id = self._verified_repository_id(
+            repo, repository_guard=repository_guard,
+            require_private=True, require_write=True,
+        )
+        issue_input: Dict[str, Any] = {
+            "repositoryId": repo_id, "title": title, "body": body,
+        }
+        if label_ids:
+            issue_input["labelIds"] = list(label_ids)
+        data = self.graphql(CREATE_ISSUE_MUTATION, {"input": issue_input})
+        issue = ((data.get("createIssue") or {}).get("issue"))
+        if not isinstance(issue, dict) or not issue.get("number"):
+            raise TrackWorkError("malformed_response", "Create issue response is incomplete", 4)
+        ref = IssueRef(repo, int(issue["number"]))
+        parsed = self._parse_issue_node(issue, ref)
+        if parsed.repo_id != repo_id:
+            raise TrackWorkError(
+                "read_back_mismatch", "Created issue repository identity mismatch", 4
+            )
+        if not parsed.repo_private:
+            raise TrackWorkError(
+                "privacy_violation", "Created issue repository is not private", 2
+            )
+        return parsed
 
     def get_issue(self, ref: IssueRef) -> IssueInfo:
         return self.resolve_issues([ref])[ref.key]
@@ -455,23 +659,31 @@ class GhClient:
         if not data.get(field):
             raise TrackWorkError("malformed_response", error_message, 4)
 
-    def ensure_label(self, repo: str, name: str, create: bool) -> Optional[str]:
+    def ensure_label(self, repo: str, name: str, create: bool,
+                     repository_guard: Optional[RepositoryGuard] = None) -> Optional[str]:
         owner, repo_name = repo.split("/", 1)
-        query = ("query($owner:String!,$name:String!,$label:String!){"
-                 "repository(owner:$owner,name:$name){id label(name:$label){id name}}}")
-        data = self.graphql(query, {"owner": owner, "name": repo_name, "label": name})
+        data = self.graphql(
+            REPOSITORY_LABEL_QUERY,
+            {"owner": owner, "name": repo_name, "label": name},
+        )
         repository = data.get("repository")
         if not isinstance(repository, dict):
             raise TrackWorkError("repo_not_found", f"Repository not found: {repo}", 2)
+        repository_id = self._validate_repository_evidence(
+            repository, repo, repository_guard=repository_guard
+        )
         label = repository.get("label")
         if isinstance(label, dict) and label.get("id"):
             return str(label["id"])
         if not create:
             return None
-        return self._create_label(str(repository.get("id")), name, owner, repo_name)
+        return self._create_label(
+            repository_id, name, owner, repo_name, repository_guard
+        )
 
     def _create_label(self, repository_id: str, name: str,
-                      owner: str, repo_name: str) -> str:
+                      owner: str, repo_name: str,
+                      repository_guard: Optional[RepositoryGuard] = None) -> str:
         mutation = ("mutation($input:CreateLabelInput!){createLabel(input:$input){label{id name}}}")
         variables = {"input": {
             "repositoryId": repository_id, "name": name,
@@ -482,30 +694,55 @@ class GhClient:
         except TrackWorkError as exc:
             if exc.kind not in ("api_error", "malformed_response", "timeout"):
                 raise
-            return self._existing_label_after_create_error(owner, repo_name, name)
+            return self._existing_label_after_create_error(
+                owner, repo_name, name, repository_id, repository_guard
+            )
         label = ((data.get("createLabel") or {}).get("label") or {})
         if not label.get("id"):
             raise TrackWorkError("malformed_response", "Create label response lacks ID", 4)
         return str(label["id"])
 
-    def _existing_label_after_create_error(self, owner: str, repo_name: str,
-                                           name: str) -> str:
-        query = ("query($owner:String!,$name:String!,$label:String!){"
-                 "repository(owner:$owner,name:$name){label(name:$label){id name}}}")
-        data = self.graphql(query, {"owner": owner, "name": repo_name, "label": name})
-        label = ((data.get("repository") or {}).get("label") or {})
+    def _existing_label_after_create_error(
+        self, owner: str, repo_name: str, name: str, repository_id: str,
+        repository_guard: Optional[RepositoryGuard] = None,
+    ) -> str:
+        data = self.graphql(
+            REPOSITORY_LABEL_QUERY,
+            {"owner": owner, "name": repo_name, "label": name},
+        )
+        repository = data.get("repository")
+        if not isinstance(repository, dict):
+            raise TrackWorkError(
+                "repo_not_found", f"Repository not found: {owner}/{repo_name}", 2
+            )
+        self._validate_repository_evidence(
+            repository, f"{owner}/{repo_name}",
+            repository_guard=repository_guard,
+            expected_repository_id=repository_id,
+        )
+        label = repository.get("label") or {}
         if label.get("id"):
             return str(label["id"])
         raise TrackWorkError("api_error", "Unable to create tracking label", 4)
 
-    def add_issue_labels(self, issue_id: str, label_ids: List[str]) -> None:
+    def add_issue_labels(self, issue_id: str, label_ids: List[str],
+                         repository_guard: Optional[RepositoryGuard] = None) -> None:
+        if repository_guard is not None:
+            self._verified_repository_id(
+                repository_guard.repository, repository_guard=repository_guard
+            )
         query = ("mutation($issueId:ID!,$labelIds:[ID!]!){addLabelsToLabelable(input:{"
                  "labelableId:$issueId,labelIds:$labelIds}){labelable{... on Issue{id}}}}")
         data = self.graphql(query, {"issueId": issue_id, "labelIds": label_ids})
         if not data.get("addLabelsToLabelable"):
             raise TrackWorkError("malformed_response", "Add label response is incomplete", 4)
 
-    def update_issue_body(self, issue_id: str, body: str) -> None:
+    def update_issue_body(self, issue_id: str, body: str,
+                          repository_guard: Optional[RepositoryGuard] = None) -> None:
+        if repository_guard is not None:
+            self._verified_repository_id(
+                repository_guard.repository, repository_guard=repository_guard
+            )
         query = "mutation($issueId:ID!,$body:String!){updateIssue(input:{id:$issueId,body:$body}){issue{id body}}}"
         data = self.graphql(query, {"issueId": issue_id, "body": body})
         if not ((data.get("updateIssue") or {}).get("issue") or {}).get("id"):

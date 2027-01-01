@@ -10,9 +10,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from track_work_core import (
     CONFIG_VERSION, Config, FIELD_KEYS, FIELD_TYPES, ItemSpec, PROJECT_URL,
-    REPO, TrackWorkError, load_plan_file, normalize_related, parse_ref,
+    REPO, TrackWorkError, load_plan_document, normalize_related, parse_ref,
     resolve_config, safe_text, trusted_roots, user_config_path,
-    validate_config_data, validate_discussion,
+    validate_config_data, validate_discussion, validate_plan_data,
+)
+from track_work_coordination import (
+    CoordinationSpec, coordinate, coordination_error_outcome,
+    parse_coordination_plan,
 )
 from track_work_github import GhClient
 from track_work_service import discover_project, maintain, reconcile
@@ -85,7 +89,29 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--archive-days", type=int, default=None, dest="archive_days")
     parser.add_argument("--archive", action=argparse.BooleanOptionalAction,
                         default=None, dest="archive_enabled")
+    parser.add_argument("--coordination-repository", dest="coordination_repository",
+                        help="Optional private coordination repository (owner/repo)")
+    parser.add_argument("--coordination-label", dest="coordination_label",
+                        help="Optional label for coordination issues")
     parser.add_argument("--non-interactive", action="store_true", dest="non_interactive")
+
+
+def _add_coordination_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--initiative", dest="initiative",
+                        help="Immutable coordination initiative identifier")
+    parser.add_argument("--coordination-issue", dest="coordination_issue",
+                        help="Existing coordination issue reference to adopt or update")
+    parser.add_argument("--coordination-title", dest="coordination_title",
+                        help="Title used when creating a coordination issue")
+    parser.add_argument("--coordination-status", dest="coordination_status")
+    parser.add_argument("--coordination-next-action", dest="coordination_next_action")
+    parser.add_argument("--coordination-waiting-on", dest="coordination_waiting_on")
+    parser.add_argument("--coordination-source", action="append",
+                        dest="coordination_sources",
+                        help="Canonical source issue/PR reference (repeatable)")
+    parser.add_argument("--coordination-decisions", dest="coordination_decisions")
+    parser.add_argument("--coordination-blockers", dest="coordination_blockers")
+    parser.add_argument("--coordination-discussion", dest="coordination_discussion")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -102,6 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
     update = sub.add_parser("update", help="Register issues and update fields/handover metadata")
     _add_common(update)
     _add_update_options(update)
+    _add_coordination_options(update)
     reconcile_cmd = sub.add_parser("reconcile", help="Reconcile a JSON plan of issue updates")
     _add_common(reconcile_cmd)
     reconcile_cmd.add_argument("--input", required=True, help="Plan JSON path or - for stdin")
@@ -110,6 +137,12 @@ def build_parser() -> argparse.ArgumentParser:
     maintain_cmd = sub.add_parser("maintain", help="Maintain project lifecycle and reopened items")
     _add_common(maintain_cmd)
     maintain_cmd.add_argument("--dry-run", action="store_true")
+    coordinate_cmd = sub.add_parser(
+        "coordinate", help="Create, adopt or update one coordination issue"
+    )
+    _add_common(coordinate_cmd)
+    _add_coordination_options(coordinate_cmd)
+    coordinate_cmd.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -137,12 +170,52 @@ def _open_project(client: Any, config: Config) -> Any:
 
 
 def _prepare_specs(args: argparse.Namespace, cwd: Path,
-                   env: Dict[str, str]) -> Optional[List[ItemSpec]]:
+                   env: Dict[str, str]) -> Tuple[Optional[List[ItemSpec]],
+                                                 Optional[CoordinationSpec]]:
     if args.command == "update":
-        return _cli_specs(args)
+        return _cli_specs(args), _coordination_spec_from_args(args)
     if args.command == "reconcile":
-        return load_plan_file(args.input, trusted_roots(cwd, env), cwd)
-    return None
+        document = load_plan_document(
+            args.input, trusted_roots(cwd, env), cwd
+        )
+        specs = validate_plan_data(document)
+        return specs, parse_coordination_plan(document.get("coordination"))
+    if args.command == "coordinate":
+        spec = _coordination_spec_from_args(args)
+        if spec is None:
+            raise TrackWorkError(
+                "validation_error",
+                "coordinate requires initiative or coordination issue fields",
+                2,
+            )
+        return [], spec
+    return None, None
+
+
+def _coordination_spec_from_args(args: argparse.Namespace) -> Optional[CoordinationSpec]:
+    raw: Dict[str, Any] = {}
+    if args.initiative is not None:
+        raw["initiative"] = args.initiative
+    if args.coordination_issue is not None:
+        raw["issue"] = args.coordination_issue
+    if args.coordination_title is not None:
+        raw["title"] = args.coordination_title
+    for key, attr in (
+        ("status", "coordination_status"),
+        ("next_action", "coordination_next_action"),
+        ("waiting_on", "coordination_waiting_on"),
+        ("decisions", "coordination_decisions"),
+        ("blockers", "coordination_blockers"),
+        ("discussion", "coordination_discussion"),
+    ):
+        value = getattr(args, attr, None)
+        if value is not None:
+            raw[key] = value
+    if args.coordination_sources is not None:
+        raw["sources"] = args.coordination_sources
+    if not raw:
+        return None
+    return parse_coordination_plan(raw)
 
 
 def _ask(prompt_text: str, input_fn: Any) -> str:
@@ -431,6 +504,8 @@ def _config_from_setup(base_config: Config, project: Any, fields: Dict[str, str]
         archive_days=base_config.archive_days,
         archive_enabled=base_config.archive_enabled,
         version=CONFIG_VERSION,
+        coordination_repository=base_config.coordination_repository,
+        coordination_label=base_config.coordination_label,
     )
 
 
@@ -455,6 +530,11 @@ def _setup_config_file_payload(config: Config, project: Any) -> Dict[str, Any]:
         payload["priority_options"] = list(config.priority_options)
     if config.waiting_on_options:
         payload["waiting_on_options"] = list(config.waiting_on_options)
+    if config.coordination_repository:
+        coordination: Dict[str, Any] = {"repository": config.coordination_repository}
+        if config.coordination_label:
+            coordination["label"] = config.coordination_label
+        payload["coordination"] = coordination
     return validate_config_data(payload, "setup")
 
 
@@ -635,22 +715,93 @@ def run(
             args, active_client, active_cwd, active_env, interactive_mode, prompt_fn
         )
     issue_only = bool(getattr(args, "issue_only", False))
+    if args.command == "coordinate":
+        config = resolve_config(
+            vars(args), cwd=active_cwd, env=active_env, require_project=False
+        )
+        specs, coordination_spec = _prepare_specs(args, active_cwd, active_env)
+        return _run_coordinate_command(
+            active_client, config, coordination_spec, args.dry_run, now
+        )
     config = _resolve_command_config(
         args, active_client, active_cwd, active_env, interactive_mode,
         prompt_fn, issue_only,
     )
-    specs = _prepare_specs(args, active_cwd, active_env)
+    specs, coordination_spec = _prepare_specs(args, active_cwd, active_env)
     project = None if issue_only else _open_project(active_client, config)
     if args.command == "discover":
         return discover_project(project, config)
     if args.command in ("update", "reconcile"):
-        return reconcile(active_client, config, specs or [], project,
-                         args.dry_run, now=now)
+        report = reconcile(active_client, config, specs or [], project,
+                           args.dry_run, now=now)
+        if coordination_spec is not None:
+            _attach_coordination(
+                report, active_client, config, coordination_spec,
+                args.dry_run, now,
+            )
+        return report
     if args.command == "maintain":
         return maintain(
             active_client, project, args.dry_run, now=now, config=config
         )
     raise TrackWorkError("validation_error", "Unknown command", 2)
+
+
+def _coordinate_report(dry_run: bool, outcome: Dict[str, Any],
+                       exit_code: int = 4) -> Dict[str, Any]:
+    ok = outcome.get("sync_status") not in ("failed", "partial")
+    report: Dict[str, Any] = {
+        "ok": ok, "command": "coordinate", "dry_run": dry_run,
+        "coordination": outcome, "errors": list(outcome.get("errors") or []),
+    }
+    if not ok:
+        report["exit_code"] = exit_code
+    return report
+
+
+def _run_coordinate_command(
+    client: Any, config: Config, spec: Optional[CoordinationSpec],
+    dry_run: bool, now: Optional[datetime],
+) -> Dict[str, Any]:
+    if spec is None:
+        raise TrackWorkError(
+            "validation_error", "coordinate requires initiative or coordination issue fields", 2
+        )
+    try:
+        outcome = coordinate(client, config, spec, dry_run=dry_run, now=now)
+    except TrackWorkError as exc:
+        outcome = coordination_error_outcome(
+            exc, config.coordination_repository, spec
+        )
+        return _coordinate_report(dry_run, outcome, exc.exit_code)
+    return _coordinate_report(dry_run, outcome)
+
+
+def _attach_coordination(
+    report: Dict[str, Any], client: Any, config: Config,
+    spec: CoordinationSpec, dry_run: bool, now: Optional[datetime],
+) -> None:
+    source_ok = bool(report.get("ok", True))
+    try:
+        outcome = coordinate(client, config, spec, dry_run=dry_run, now=now)
+    except TrackWorkError as exc:
+        outcome = coordination_error_outcome(
+            exc, config.coordination_repository, spec
+        )
+        report["coordination"] = outcome
+        report["errors"] = list(report.get("errors") or []) + list(outcome["errors"])
+        report["ok"] = False
+        report["partial"] = True
+        if source_ok:
+            report["exit_code"] = exc.exit_code
+        return
+    report["coordination"] = outcome
+    if outcome.get("sync_status") in ("failed", "partial") or outcome.get("errors"):
+        report["errors"] = list(report.get("errors") or []) + list(outcome.get("errors") or [])
+        report["ok"] = False
+        report["partial"] = True
+        if source_ok:
+            report["exit_code"] = 4
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -663,7 +814,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         }, indent=2, sort_keys=True), file=sys.stderr)
         return exc.exit_code
     print(json.dumps(report, indent=2, sort_keys=True))
-    return 0 if report.get("ok", True) else 4
+    return 0 if report.get("ok", True) else int(report.get("exit_code", 4))
 
 
 if __name__ == "__main__":
