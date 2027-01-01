@@ -1143,8 +1143,9 @@ class CleanupHelperTests(unittest.TestCase):
             cleanup._validate_remote_name(["--help"])
         with self.assertRaises(cleanup.EvidenceError):
             cleanup._validate_worktree_path_operand("relative/path")
+        absent_repo = self_absent_path()
         with self.assertRaises(cleanup.EvidenceError):
-            cleanup._run_git(self_absent_path(), "status")
+            cleanup._run_git(absent_repo, "status")
 
     def test_path_and_file_helpers_reject_unsafe_inputs(self):
         temp = tempfile.TemporaryDirectory()
@@ -1216,7 +1217,7 @@ class CleanupHelperTests(unittest.TestCase):
             cleanup._parse_remote_heads("a" * 40 + "\trefs/tags/v1")
         with self.assertRaises(cleanup.EvidenceError):
             cleanup._parse_remote_heads("a" * 40 + "\trefs/heads/main\n" + "b" * 40 + "\trefs/heads/main")
-        self.assertEqual(cleanup._parse_branch_line("\t\t\t\t\t"), None)
+        self.assertIsNone(cleanup._parse_branch_line("\t\t\t\t\t"))
         parsed = cleanup._parse_branch_line(
             "feature\t" + "a" * 40 + "\trefs/remotes/origin/feature\torigin\trefs/remotes/origin/other\t[gone]"
         )
@@ -1274,7 +1275,7 @@ class CleanupHelperTests(unittest.TestCase):
         self.assertEqual(cleanup._remote_identity(None, None)[1], "unavailable")
         self.assertEqual(cleanup._remote_identity({"repository": "bad"}, None)[1], "unavailable")
         verified_remote = {"repository": repo, "verified": True, "stale": False}
-        self.assertEqual(cleanup._remote_identity(verified_remote, "git@github.com:owner/repo.git")[1], None)
+        self.assertIsNone(cleanup._remote_identity(verified_remote, "git@github.com:owner/repo.git")[1])
         self.assertEqual(cleanup._remote_identity(verified_remote, "git@github.com:other/repo.git")[1], "unavailable")
         patterns, valid = cleanup._policy_patterns({"protected_branches": "bad"}, ["main"])
         self.assertFalse(valid)
@@ -1307,7 +1308,7 @@ class CleanupHelperTests(unittest.TestCase):
             broken_external = fixture.external()
             broken_external[key] = "bad"
             plan = cleanup.plan_repository(fixture.work, broken_external)
-            self.assertTrue(plan["evidence"]["pr"]["status"] in ("available", "unavailable"))
+            self.assertIn(plan["evidence"]["pr"]["status"], ("available", "unavailable"))
         bad_plan_external = fixture.external()
         bad_plan_external["freshness"] = "bad"
         plan = cleanup.plan_repository(fixture.work, bad_plan_external)

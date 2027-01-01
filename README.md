@@ -190,6 +190,6 @@ python3 -m unittest discover -s skills/sonar-scan/scripts -v
 python3 -m unittest discover -s skills/track-work/scripts -v
 ```
 
-Tests are offline and require only Python's standard library. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding skills and commands.
+Tests are offline and require only Python's standard library. CI additionally measures `commands/opencode/cleanup_plan.py` with `coverage.py` and enforces at least 80% line coverage while writing `coverage.xml` (configured in `sonar-project.properties`). SonarCloud automatic analysis does not ingest Python coverage reports; if this project switches to CI-based analysis, use that report so new-code coverage reflects real execution rather than the automatic-analysis 0% placeholder. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding skills and commands.
 
 Licensed under the [MIT License](LICENSE).
