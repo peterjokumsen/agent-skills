@@ -166,7 +166,8 @@ class SkillRoutingTests(unittest.TestCase):
         create_ref = read("skills/create-pr/references/repository-workflows.md")
         monitor = read("skills/monitor-pr/SKILL.md")
         monitor_ref = read("skills/monitor-pr/references/repository-adapters.md")
-        for text in (create, create_ref, monitor, monitor_ref):
+        stack = read("skills/stack-pr/SKILL.md")
+        for text in (create, create_ref, monitor, monitor_ref, stack):
             lower = text.lower()
             self.assertIn("track-work", text)
             self.assertIn("optional", lower)
@@ -175,6 +176,13 @@ class SkillRoutingTests(unittest.TestCase):
         self.assertIn("Do not duplicate project discovery", create)
         self.assertIn("do not mark work done", monitor.lower())
         self.assertIn("mark work done from check status", monitor_ref.lower())
+        stack_lower = stack.lower()
+        self.assertIn("owns aggregate tracker updates", stack_lower)
+        self.assertIn("preparation-only", stack_lower)
+        self.assertIn("read-only by default", stack_lower + monitor.lower())
+        self.assertIn("issue-only", create.lower() + stack_lower)
+        self.assertIn("do not duplicate project logic", stack_lower)
+        self.assertIn("do not mark work done", stack_lower)
 
     def test_skills_in_install_guidance(self):
         readme = read("README.md")
