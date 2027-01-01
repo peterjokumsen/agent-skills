@@ -10,3 +10,5 @@ __pycache__/
 !.vscode/extensions.json
 !.vscode/tasks.json
 !.vscode/launch.json
+coverage.xml
+htmlcov/
