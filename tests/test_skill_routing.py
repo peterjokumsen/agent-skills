@@ -185,6 +185,19 @@ class SkillRoutingTests(unittest.TestCase):
         self.assertIn("do not duplicate project logic", stack_lower)
         self.assertIn("do not mark work done", stack_lower)
 
+    def test_global_guidance_requires_work_tracking(self):
+        guidance = read("docs/global-agents.md")
+        lower = " ".join(guidance.lower().split())
+        for required in (
+            "register it in the configured work tracker",
+            "before handing work back",
+            "next action and who is responsible",
+            "mark work done only after acceptance criteria are satisfied",
+            "report the failed update explicitly",
+            "track-work",
+        ):
+            self.assertIn(required, lower)
+
     def test_skills_in_install_guidance(self):
         readme = read("README.md")
         for name in ("create-pr", "monitor-pr", "stack-pr", "sonar-scan", "track-work"):
