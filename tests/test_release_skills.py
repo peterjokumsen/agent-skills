@@ -79,10 +79,17 @@ class ReleasePlanningTests(unittest.TestCase):
         self.assertEqual([r.tag for r in self.plan(publications)],
                          ["create-pr/v1.1.11", "monitor-pr/v1.1.2"])
 
-    def test_deleted_skill_is_not_released(self):
+    def test_deleted_skill_is_not_released_and_preserves_history(self):
+        self.write("skills/monitor-pr/SKILL.md", "changed")
+        self.commit()
+        tag = "monitor-pr/v1.1.2"
+        release.git("tag", tag)
+        self.assertEqual([r.tag for r in self.plan()], [tag])
+        self.write("skills/monitor-pr/SKILL.md", "temporary")
         Path("skills/monitor-pr/SKILL.md").unlink()
         self.commit()
-        self.assertEqual(self.plan(), [])
+        self.assertEqual(self.plan({tag: "published"}), [])
+        self.assertEqual(release.git("tag", "--list", "monitor-pr/v*"), tag)
 
     def test_same_candidate_tag_without_release_can_be_recovered(self):
         self.write("skills/create-pr/SKILL.md", "changed")
@@ -185,72 +192,6 @@ class ReleasePlanningTests(unittest.TestCase):
         self.commit()
         with self.assertRaisesRegex(ValueError, "Unpublished or draft tag"):
             self.plan()
-
-    def test_sonar_skill_and_command_bundle_version_independently(self):
-        skill_path = "skills/sonar-scan/SKILL.md"
-        command_path = "commands/opencode/sonar.md"
-        self.write(skill_path, "sonar")
-        self.write(command_path, "sonar")
-        candidate = self.commit("feat(skills): add sonar skill and command")
-        self.assertEqual(self.plan(), [
-            release.Release("opencode-commands", "opencode-commands/v1.0.0",
-                            candidate, None),
-            release.Release("sonar-scan", "sonar-scan/v1.0.0", candidate, None),
-        ])
-        release.git("tag", "opencode-commands/v1.0.0")
-        release.git("tag", "sonar-scan/v1.0.0")
-        published = {
-            "opencode-commands/v1.0.0": "published",
-            "sonar-scan/v1.0.0": "published",
-        }
-        self.write(skill_path, "sonar changed")
-        candidate = self.commit("fix(sonar-scan): refine guidance")
-        self.assertEqual(self.plan(published), [
-            release.Release("sonar-scan", "sonar-scan/v1.0.1", candidate,
-                            "sonar-scan/v1.0.0"),
-        ])
-        release.git("tag", "sonar-scan/v1.0.1")
-        published["sonar-scan/v1.0.1"] = "published"
-        self.write("README.md", "documentation only")
-        self.commit("docs: update README")
-        self.assertEqual(self.plan(published), [])
-
-    def test_sonar_script_fixtures_and_docs_release_independently(self):
-        skill_fixture = "skills/sonar-scan/scripts/fixtures/example.json"
-        command_path = "commands/opencode/sonar.md"
-        self.write("skills/sonar-scan/SKILL.md", "sonar")
-        self.write(skill_fixture, "{}")
-        self.write(command_path, "sonar")
-        candidate = self.commit("feat(skills): add sonar wrapper fixture")
-        self.assertEqual(self.plan(), [
-            release.Release("opencode-commands", "opencode-commands/v1.0.0",
-                            candidate, None),
-            release.Release("sonar-scan", "sonar-scan/v1.0.0", candidate, None),
-        ])
-        release.git("tag", "opencode-commands/v1.0.0")
-        release.git("tag", "sonar-scan/v1.0.0")
-        published = {
-            "opencode-commands/v1.0.0": "published",
-            "sonar-scan/v1.0.0": "published",
-        }
-        self.write(skill_fixture, '{"updated": true}')
-        candidate = self.commit("fix(sonar-scan): update fixture")
-        self.assertEqual(self.plan(published), [
-            release.Release("sonar-scan", "sonar-scan/v1.0.1", candidate,
-                            "sonar-scan/v1.0.0"),
-        ])
-        release.git("tag", "sonar-scan/v1.0.1")
-        published["sonar-scan/v1.0.1"] = "published"
-        self.write("README.md", "documentation only")
-        self.write("docs/global-agents.md", "documentation only")
-        self.commit("docs: update sonar guidance")
-        self.assertEqual(self.plan(published), [])
-        self.write(command_path, "updated sonar command")
-        candidate = self.commit("feat(commands): update sonar command")
-        self.assertEqual(self.plan(published), [
-            release.Release("opencode-commands", "opencode-commands/v1.0.1",
-                            candidate, "opencode-commands/v1.0.0"),
-        ])
 
     def test_cleanup_helper_change_releases_only_opencode_bundle(self):
         helper = "commands/opencode/cleanup_plan.py"

@@ -22,8 +22,6 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Test monitor-pr
         run: python3 -m unittest discover -s skills/monitor-pr/scripts -v
-      - name: Test sonar-scan
-        run: python3 -m unittest discover -s skills/sonar-scan/scripts -v
       - name: Test track-work
         run: python3 -m unittest discover -s skills/track-work/scripts -v
       - name: Measure cleanup planner coverage

@@ -10,13 +10,11 @@ AGENTS = {
     "workflow": "plan",
     "affected": "build", "infra-check": "build", "pr": "build",
     "monitor": "build", "implement": "build", "cleanup": "build",
-    "sonar": "build",
 }
 SKILL_REFERENCES = {
-    "pr": {"create-pr", "stack-pr", "monitor-pr", "sonar-scan"},
+    "pr": {"create-pr", "stack-pr", "monitor-pr"},
     "monitor": {"monitor-pr"},
-    "implement": {"create-pr", "stack-pr", "monitor-pr", "sonar-scan"},
-    "sonar": {"sonar-scan"},
+    "implement": {"create-pr", "stack-pr", "monitor-pr"},
 }
 
 
@@ -60,65 +58,18 @@ class OpenCodeCommandTests(unittest.TestCase):
                 for skill in references:
                     self.assertTrue((ROOT / "skills" / skill / "SKILL.md").is_file())
 
-    def test_sonar_command_safety_contract(self):
-        body = (COMMANDS / "sonar.md").read_text(encoding="utf-8")
-        safeguards = (
-            "Default invocation is planning/read-only preflight",
-            "`--fix` explicitly authorizes bounded source remediation",
-            "Do not use `--submit` or any cloud upload unless the user explicitly authorizes",
-            "existing developer environment token",
-            "never as CLI arguments",
-            "do not perform credential lookup",
-            "Never create Sonar projects",
-            "settings/exclusions/quality gates/plans/paid services",
-            "official main or pull-request analysis",
-            "arbitrary fallback scans",
-            "Connected Mode or manual verification",
-            "Never claim a pass",
-            "Do not hide or suppress findings",
-            "weaken tests or modify unrelated code",
-            "Preserve repository remediation limits and any existing attempt budget",
-            "explicit user consent",
-            "never automatically resubmit in a loop",
-            "advisory only",
-            "repository-native wrapper around the pinned shared `sonar-local` binary",
-            "exact binary version check",
-            "canonical v1 result contract",
-            "Do not duplicate scanner, Sonar API or tool installation logic",
-            "capability evidence",
-            "exact task revision attribution",
-            "preflight-ready",
-            "actual scan findings or gate",
-            "do not add v2 or older-contract compatibility",
-            "offline preflight records capability as not-evaluated",
-            "pinned shared CLI verify cloud capability immediately before uploading",
-        )
-        for safeguard in safeguards:
-            with self.subTest(safeguard=safeguard):
-                self.assertIn(safeguard, body)
-
-    def test_workflow_commands_integrate_optional_preflight(self):
+    def test_workflow_commands_exclude_retired_sonar_preflight(self):
+        for name in ("pr", "implement", "workflow"):
+            body = (COMMANDS / (name + ".md")).read_text(encoding="utf-8").lower()
+            with self.subTest(command=name):
+                for retired in (
+                    "sonar-scan", "sonar-local", "preflight-ready",
+                    "optional repository-local sonar preflight",
+                ):
+                    self.assertNotIn(retired, body)
         for name in ("pr", "implement"):
             body = (COMMANDS / (name + ".md")).read_text(encoding="utf-8")
-            with self.subTest(command=name):
-                self.assertIn("optional repository-local Sonar preflight", body)
-                self.assertIn("advisory", body)
-                self.assertIn("duplicate scans", body)
-                self.assertIn("exact-head CI/Sonar", body)
-                self.assertIn("missing local evidence as a pass", body)
-                self.assertIn("pinned shared `sonar-local` binary", body)
-                self.assertIn("canonical v1", body)
-                self.assertIn("preflight-ready", body)
-                self.assertIn("scanner", body)
-        body = (COMMANDS / "workflow.md").read_text(encoding="utf-8")
-        self.assertIn("optional repository-local Sonar preflight", body)
-        self.assertIn("cloud-upload authorization", body)
-        self.assertIn("duplicate-scan avoidance", body)
-        self.assertIn("advisory versus authoritative exact-head evidence", body)
-        self.assertIn("pinned shared binary", body)
-        self.assertIn("exact binary version-check", body)
-        self.assertIn("canonical v1 result contract", body)
-        self.assertIn("preflight-ready versus actual scan findings/gate", body)
+            self.assertIn("exact-head CI/Sonar", body)
 
     def test_workflow_audit_report_contract(self):
         body = (COMMANDS / "workflow.md").read_text(encoding="utf-8")

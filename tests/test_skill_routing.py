@@ -42,6 +42,7 @@ class SkillRoutingTests(unittest.TestCase):
     def test_shipped_skills_have_no_project_specific_assumptions(self):
         forbidden = (
             "memorywell", "memwell", "sonarcloud",
+            "sonar-scan", "sonar-local", "preflight-ready",
             "affected nx", "nx_no_cloud",
             "ci_pr-watch", "ci_pr-diagnose", "ci_attempts", "agent-ci-validation",
             ".agents/workflows/", ".opencode/skills/", "docs/stacked_prs.md",
@@ -69,69 +70,6 @@ class SkillRoutingTests(unittest.TestCase):
         self.assertIn("Never substitute weaker evidence", monitor)
         self.assertIn("preparation-only", stack)
         self.assertIn("Never merge, auto-merge, approve or bypass rulesets", stack)
-
-    def test_sonar_skill_is_independent_and_integrated_optional(self):
-        skill = SKILLS / "sonar-scan"
-        for relative in (
-            "SKILL.md", "references/result-contract.md",
-            "references/repository-discovery.md",
-            "references/shared-binary.md", "scripts/sonar_result.py",
-            "scripts/discover_native.py", "scripts/test_sonar_result.py",
-            "scripts/test_sonar_conformance.py", "scripts/test_discover_native.py",
-            "scripts/fixtures/canonical/SHA256SUMS", "agents/openai.yaml",
-            "assets/icon.svg",
-        ):
-            self.assertTrue((skill / relative).is_file(), relative)
-        self.assertIn("name: sonar-scan", read("skills/sonar-scan/SKILL.md"))
-        create = read("skills/create-pr/SKILL.md")
-        reference = read("skills/create-pr/references/repository-workflows.md")
-        stack = read("skills/stack-pr/SKILL.md")
-        global_guidance = read("docs/global-agents.md")
-        self.assertIn("sonar-scan", create)
-        self.assertIn("sonar-scan", reference)
-        for text in (create, reference, stack, global_guidance):
-            lower = text.lower()
-            self.assertIn("sonar", lower)
-            self.assertIn("advisory", lower)
-            self.assertIn("optional", lower)
-            self.assertIn("authoritative", lower)
-            self.assertIn("exact-head", lower)
-        self.assertIn("without duplicate scans", create.lower())
-        self.assertIn("never claim parity", create.lower())
-        self.assertIn("unsupported", reference.lower())
-        self.assertIn("Connected Mode", reference)
-        self.assertIn("attempt budget", stack.lower())
-        for text in (read("skills/sonar-scan/SKILL.md"), create, reference):
-            lower = text.lower()
-            self.assertIn("pinned", lower)
-            self.assertIn("canonical v1", lower)
-            self.assertIn("preflight-ready", lower)
-            self.assertIn("capability", lower)
-        shared = read("skills/sonar-scan/references/shared-binary.md")
-        for phrase in (
-            "non-draft", "matching checksum", "sonar-local --version",
-            "exact match", "canonical `contracts/sonar-local/v1/result.schema.json`",
-            "schema version 1 only", "no v2", "tool installation engine",
-        ):
-            self.assertIn(phrase, shared)
-        contract = read("skills/sonar-scan/references/result-contract.md")
-        for phrase in (
-            "schemaVersion: 1", "capability", "go-coverprofile",
-            "cobertura", "typescript", "task.revision", "no v2",
-            "preflight-ready",
-            "Offline preflight cannot establish cloud capability",
-            "shared CLI verifies capability immediately before uploading",
-            "multiple reports may share a language when their paths are distinct",
-            "duplicate report paths are rejected",
-        ):
-            self.assertIn(phrase, contract)
-        self.assertNotIn("duplicate-language", contract)
-        skill = read("skills/sonar-scan/SKILL.md")
-        self.assertIn("offline preflight cannot establish cloud capability", skill)
-        self.assertIn("shared CLI verify plan/project/visibility/analysis-mode capability", skill)
-        workflows = read("skills/create-pr/references/repository-workflows.md")
-        self.assertIn("offline preflight cannot establish cloud plan/project/visibility/analysis-mode eligibility", workflows)
-        self.assertIn("pinned shared CLI verifies capability immediately before uploading", workflows)
 
     def test_track_work_is_independent_skill(self):
         skill = SKILLS / "track-work"
@@ -284,12 +222,13 @@ class SkillRoutingTests(unittest.TestCase):
 
     def test_skills_in_install_guidance(self):
         readme = read("README.md")
-        for name in ("create-pr", "monitor-pr", "stack-pr", "sonar-scan", "track-work"):
+        for name in ("create-pr", "monitor-pr", "stack-pr", "track-work"):
             self.assertIn(name, readme)
         self.assertIn("skills/stack-pr", readme)
-        self.assertIn("skills/sonar-scan", readme)
         self.assertIn("skills/track-work", readme)
-        self.assertIn("Local Sonar preflight (optional)", readme)
+        self.assertNotIn("skills/sonar-scan", readme)
+        self.assertIn("npx skills remove -g -a codex sonar-scan", readme)
+        self.assertIn("obsolete `sonar.md`", readme)
 
 if __name__ == "__main__":
     unittest.main()
