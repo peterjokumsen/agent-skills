@@ -8,11 +8,11 @@ and implementation.
 ## Tracking label
 
 Each tracked issue receives a configurable label, defaulting to
-`development-hq`. Configure it with `tracking_label` in config,
+`work-tracked`. Configure it with `tracking_label` in config,
 `TRACK_WORK_TRACKING_LABEL`, or `--tracking-label`. The skill validates the
 label name, creates it when missing and authorized, and only adds it when
-absent. Issue searches such as `label:development-hq` retrieve tracked work
-without the Projects API.
+absent. Issue searches such as `label:work-tracked` retrieve tracked work
+without the Projects API; configured labels work the same way.
 
 ## Managed section
 
@@ -23,9 +23,9 @@ comment markers:
 <!-- track-work:handover:start -->
 ## Agent-managed work handover
 
-- **Status:** In progress
+- **Status:** STATUS_VALUE
 - **Next action:** Implement and validate the scoped change
-- **Waiting on:** Agent
+- **Waiting on:** RESPONSIBLE_PARTY
 - **Related issues and PRs:** #120, OWNER/REPO#456
 - **Outstanding findings or blockers:** None recorded
 - **Last meaningful update:** 2027-01-01T12:00:00Z
@@ -43,17 +43,19 @@ Rules:
 - Metadata values are single-line and contain no credentials, email addresses
   or unsupported links. Public issues reject non-GitHub URLs in handover
   fields so private conversation links cannot leak; credentials are rejected
-  for every issue. `Discussion` is project-only and never copied here.
+  for every issue. The configured discussion field is project-only and never
+  copied here.
 - `Related issues and PRs` accepts `#N`, `OWNER/REPO#N`, or GitHub issue/PR
   URLs. No vulnerability or private working data should be included beyond
   the concise handover fields.
 - When metadata matches the existing section, the prior `Last meaningful
   update` is retained and no issue write occurs. When metadata changes, only
   the section is replaced and the timestamp updates.
-- Maintenance also corrects stale lifecycle handovers (for example `Done`
-  left after a reopen, or a completed item still showing `In progress`) even
-  when the project Status was already changed by native automation. Failed
-  handover updates stay in errors and are retried on later runs.
+- Maintenance also corrects stale lifecycle handovers (for example a
+  configured done status left after a reopen, or a completed item still
+  showing an active status) even when the mapped project status was already
+  changed by native automation. Failed handover updates stay in errors and are
+  retried on later runs.
 
 ## Concurrent issue edits
 
@@ -87,8 +89,9 @@ updates project fields.
 
 ## Reconciliation authority
 
-Project fields and the matching issue handover fields (`Status`, `Next action`,
-`Waiting on`) are reconciled field-by-field:
+Mapped project fields (`status`, `next_action`, `waiting_on`) and the matching
+issue handover fields (`Status`, `Next action`, `Waiting on`) are reconciled
+field-by-field:
 
 - Explicit validated plan values are authoritative for both stores.
 - Matching values need no write. A value present on only one side populates the
@@ -102,21 +105,21 @@ Project fields and the matching issue handover fields (`Status`, `Next action`,
   include the field, both values and explicit resolution options (`--status`,
   `--waiting-on`, `--next-action` or reconcile plan keys) so supplying an
   explicit value updates both stores, or making the records agree resolves it.
-- `Priority` and `Discussion` are project-only; `Related issues and PRs` and
-  `Outstanding findings or blockers` are issue-only. Unspecified values are
-  preserved.
+- Configured priority and discussion fields are project-only; `Related issues
+  and PRs` and `Outstanding findings or blockers` are issue-only. Unspecified
+  values are preserved.
 - Dry-runs and unchanged reconciliation perform no writes.
 
 ## Lifecycle states
 
-- Open issues are active tracking; Done is rejected.
-- Closed-completed issues must use Done and can be archived after the configured
-  window once Done.
+- Open issues are active tracking; the configured done status is rejected.
+- Closed-completed issues must use the configured done status and can be
+  archived after the configured archive policy/window allows it.
 - Closed-not-planned issues are distinguished from completed work: they are
-  not marked Done by maintenance, are not archived, and any native-automation
-  Done status is corrected to a non-Done status.
-- Reopened or open items found archived or marked Done are restored to active
-  Backlog tracking; stale handovers are corrected even when the project status
-  was already updated by native automation.
+  not marked done by maintenance, are not archived, and any native-automation
+  done status is corrected to a configured non-done status.
+- Reopened or open items found archived or marked done are restored to the
+  configured backlog/restore status; stale handovers are corrected even when
+  the project field was already updated by native automation.
 - Archived completed items are still inspected by maintenance so stale or
   previously failed handover updates remain discoverable and retryable.

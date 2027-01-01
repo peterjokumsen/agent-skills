@@ -20,9 +20,10 @@ assume installed absolute paths.
   agent-managed handover section may be rewritten; preserve everything outside
   its markers. Re-read the issue immediately before body mutation and fail
   closed on concurrent edits or malformed markers.
-- Mark an item Done only when its issue is closed as completed and acceptance
-  is verified. Open or closed-as-not-planned issues cannot be marked Done.
-  Maintenance corrects any closed-not-planned item mistakenly marked Done.
+- Mark an item with the configured done status only when its issue is closed
+  as completed and acceptance is verified. Open or closed-as-not-planned issues
+  cannot use that done status. Maintenance corrects any closed-not-planned item
+  mistakenly marked done.
 - Never publish credentials, private conversation links or sensitive
   information into public issues. Project `Discussion` metadata is not copied
   into issue handover sections.
@@ -31,7 +32,7 @@ assume installed absolute paths.
   working tree, repository root or user config directory; symlinks are
   rejected.
 
-## Discover the project
+## Configure and discover the project
 
 Run discovery before any write:
 
@@ -39,16 +40,25 @@ Run discovery before any write:
 python3 <skill-dir>/scripts/track_work.py discover
 ```
 
-Configuration is resolved from explicit flags, environment variables,
-repository `.github/track-work.json`, then the user config at
-`$XDG_CONFIG_HOME/track-work/config.json` (falling back to
-`~/.config/track-work/config.json`). Use `--config PATH` for an explicit trusted
-file. See [configuration.md](references/configuration.md) and
-[issue-handover.md](references/issue-handover.md) for the project contract,
-plan format, handover markers and privacy rules.
+Configuration precedence is explicit CLI flags, environment variables,
+repository `.github/track-work.json`, global user config at
+`$XDG_CONFIG_HOME/track-work/config.json` (fallback
+`~/.config/track-work/config.json`), then generic defaults. Version 1 files
+strictly validate a personal or organization-owned project selector, tracking
+label, logical-to-project field mappings, lifecycle statuses, optional
+status/priority/responsible-party option lists and archive policy. Use
+`--config PATH` for an explicit trusted file. See
+[configuration.md](references/configuration.md) and
+[issue-handover.md](references/issue-handover.md) for the schema, first-use
+setup, plan format, handover markers and privacy rules.
 
-Check `project.ready`, field types/options and `viewer_can_update`. If the
-project or required fields are missing, report the exact blocker instead of
+When configuration is missing, run the setup command (or let an interactive
+command enter it): it discovers accessible projects and fields with
+authenticated GitHub access, asks only for choices that cannot be inferred
+safely, offers to save global user configuration and never creates or changes
+projects, fields, options or permissions. Non-interactive runs fail with
+actionable errors listing accessible projects. Check `project.ready`, mapped
+field types/options and `viewer_can_update`; report blockers instead of
 guessing. A read-only dry-run can plan without write permission; apply fails
 with a permission error unless the user authorizes issue-only updates.
 
@@ -60,20 +70,20 @@ and before handing work back. Supported references are issue URLs,
 Multiple repositories can be updated in one invocation or plan.
 
 ```sh
-# Preview a new item, label and handover section.
+# Preview using status/priority/responsible-party values from the configured project.
 python3 <skill-dir>/scripts/track_work.py update --dry-run \
-  --issue OWNER/REPO#123 --status "In progress" --priority P1 \
-  --waiting-on Agent --next-action "Implement and validate the scoped change" \
+  --issue OWNER/REPO#123 --status STATUS_VALUE --priority PRIORITY_VALUE \
+  --waiting-on RESPONSIBLE_PARTY --next-action "Implement and validate the scoped change" \
   --related OWNER/REPO#120
 
 # Apply idempotently to project fields, tracking label and issue handover.
 python3 <skill-dir>/scripts/track_work.py update \
-  --issue OWNER/REPO#123 --status "In progress" --priority P1 \
-  --waiting-on Agent --next-action "Implement and validate the scoped change" \
+  --issue OWNER/REPO#123 --status STATUS_VALUE --priority PRIORITY_VALUE \
+  --waiting-on RESPONSIBLE_PARTY --next-action "Implement and validate the scoped change" \
   --related OWNER/REPO#120
 ```
 
-A configurable tracking label (default `development-hq`) identifies tracked
+A configurable tracking label (default `work-tracked`) identifies tracked
 issues for GitHub issue searches, including ChatGPT integrations without
 Projects access. Each tracked issue gets one clearly marked, agent-managed
 handover section containing Status, Next action, Waiting on, Related issues
@@ -81,11 +91,13 @@ and PRs, Outstanding findings or blockers, and Last meaningful update. Existing
 content outside the markers is preserved and re-running with the same metadata
 makes no issue or project writes.
 
-Project options are discovered from the configured project, so use its exact
-status, priority and waiting-on values. Keep `Next action` concise and
-actionable, set `Waiting on` to identify who must act, and set `Discussion`
-only with a verified http(s) conversation URL; discussion metadata stays in
-the private project and is not published to issues.
+Project field names and options are configurable or discovered from the
+configured project, so use its exact status, priority and waiting-on values;
+no particular priority scale, status vocabulary or individual user is assumed.
+Keep `Next action` concise and actionable, set `Waiting on` to identify who
+must act, and set the configured discussion field only with a verified http(s)
+conversation URL; discussion metadata stays in the private project and is not
+published to issues.
 
 For batch reconciliation, pass a JSON plan with `--input FILE` or `--input -`:
 
@@ -97,7 +109,8 @@ python3 <skill-dir>/scripts/track_work.py reconcile --input plan.json
 Each item identifies an issue and only the fields to change. Existing items
 are matched by issue content and reconciled in place, so re-running is safe.
 Unspecified project fields and human issue content are preserved. Closed
-completed issues require Done; closed not-planned and open issues reject Done.
+completed issues require the configured done status; closed not-planned and
+open issues reject it.
 
 Reconciliation is field-level and deterministic. Explicit validated plan values
 win. Matching values require no write, and a missing project or handover value
@@ -144,14 +157,15 @@ python3 <skill-dir>/scripts/track_work.py maintain --dry-run
 python3 <skill-dir>/scripts/track_work.py maintain
 ```
 
-Maintenance marks closed-as-completed issues Done, archives only closed
-completed Done items after the archive window (`--archive-days`, default 14),
-and restores reopened/open issues (including archived items marked Done) to
-active Backlog tracking. It keeps project fields and marked issue handovers in
-sync for completed, reopened, archived and closed-not-planned items, including
-archived items and cases where native automation already changed project
-Status. Closed-not-planned items mistakenly marked Done by native automation
-are corrected to a non-Done status and are never archived. Open items are never
+Maintenance applies the configured done status to closed-as-completed issues,
+archives only closed completed items after the configured archive policy
+(default enabled, 14 days), and restores reopened/open issues (including
+archived items in the done status) to the configured backlog/restore status.
+It keeps mapped project fields and marked issue handovers in sync for
+completed, reopened, archived and closed-not-planned items, including archived
+items and cases where native automation already changed project status.
+Closed-not-planned items mistakenly marked done by native automation are
+corrected to a non-done status and are never archived. Open items are never
 archived and no issue is closed. Failed handover updates remain visible in the
 results/errors and are retried on later maintenance runs; a completed item is
 not archived until its handover synchronizes. See

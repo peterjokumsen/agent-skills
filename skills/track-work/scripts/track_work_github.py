@@ -129,17 +129,72 @@ class GhClient:
         query = ("query($login:String!,$after:String){user(login:$login){projectsV2("
                  "first:100,after:$after){pageInfo{hasNextPage endCursor}"
                  "nodes{id number title url public closed}}}}")
+        connection = None
         try:
             data = self.graphql(query, {"login": owner, "after": after})
-            return (data.get("user") or {}).get("projectsV2")
+            connection = (data.get("user") or {}).get("projectsV2")
         except TrackWorkError as exc:
             if exc.kind != "not_found":
                 raise
+        if connection is not None:
+            return connection
         query = ("query($login:String!,$after:String){organization(login:$login){projectsV2("
                  "first:100,after:$after){pageInfo{hasNextPage endCursor}"
                  "nodes{id number title url public closed}}}}")
         data = self.graphql(query, {"login": owner, "after": after})
         return (data.get("organization") or {}).get("projectsV2")
+
+    def _viewer_organizations(self) -> List[str]:
+        logins: List[str] = []
+        after = None
+        while True:
+            query = ("query($after:String){viewer{organizations(first:100,after:$after){"
+                     "pageInfo{hasNextPage endCursor}nodes{login}}}}")
+            data = self.graphql(query, {"after": after})
+            connection = (data.get("viewer") or {}).get("organizations") or {}
+            for node in connection.get("nodes") or []:
+                if isinstance(node, dict) and node.get("login"):
+                    logins.append(str(node["login"]))
+            page = connection.get("pageInfo") or {}
+            if not page.get("hasNextPage"):
+                break
+            after = page.get("endCursor")
+            if not after:
+                raise TrackWorkError("malformed_response", "Missing organization pagination cursor", 4)
+        return logins
+
+    def list_projects(self, owner: Optional[str] = None) -> List[Dict[str, Any]]:
+        owners = [owner] if owner else ["@me", *self._viewer_organizations()]
+        projects: List[Dict[str, Any]] = []
+        seen = set()
+        for login in owners:
+            after: Optional[str] = None
+            while True:
+                connection = self._owner_projects(login, after)
+                if connection is None:
+                    if owner is not None:
+                        raise TrackWorkError(
+                            "project_owner_not_found", "Project owner was not found", 2
+                        )
+                    break
+                nodes = connection.get("nodes")
+                if not isinstance(nodes, list):
+                    raise TrackWorkError("malformed_response", "Invalid project list response", 4)
+                for node in nodes:
+                    if not isinstance(node, dict):
+                        continue
+                    project_id = node.get("id")
+                    if project_id in seen:
+                        continue
+                    seen.add(project_id)
+                    projects.append(node)
+                page = connection.get("pageInfo") or {}
+                if not page.get("hasNextPage"):
+                    break
+                after = page.get("endCursor")
+                if not after:
+                    raise TrackWorkError("malformed_response", "Missing project pagination cursor", 4)
+        return projects
 
     def find_project(self, owner: str, selector_type: str, selector: Any) -> Dict[str, Any]:
         projects: List[Dict[str, Any]] = []

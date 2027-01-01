@@ -2,19 +2,20 @@
 
 ## Native project automations
 
-GitHub Projects provides built-in workflows such as marking items Done when an
-issue closes and archiving items matching a filter. Those settings are managed
-in the project's workflow UI; the public GraphQL API exposes workflow enabled
-state but does not provide mutations to configure built-in workflow triggers or
-filters. Do not attempt to simulate unsupported workflow mutations.
+GitHub Projects provides built-in workflows such as marking items completed
+when an issue closes and archiving items matching a filter. Those settings are
+managed in the project's workflow UI; the public GraphQL API exposes workflow
+enabled state but does not provide mutations to configure built-in workflow
+triggers or filters. Do not attempt to simulate unsupported workflow mutations.
 
 Recommended owner-managed configuration where the plan supports it:
 
 - Disable the built-in `Item closed` workflow or otherwise prevent it from
-  marking closed-not-planned/abandoned issues Done, since that trigger applies
-  to every closure reason (not only completed work). Where the workflow remains
-  enabled, agent-driven maintenance corrects any closed-not-planned item found
-  Done, but prevention belongs in the project workflow UI.
+  marking closed-not-planned/abandoned issues with the configured done status,
+  since that trigger applies to every closure reason (not only completed
+  work). Where the workflow remains enabled, agent-driven maintenance corrects
+  any closed-not-planned item found in the done status, but prevention belongs
+  in the project workflow UI.
 - Disable automatic issue closure and PR-merge-driven status changes that
   would mark or close incomplete issues. A merged PR is not proof that issue
   acceptance criteria are satisfied.
@@ -35,28 +36,33 @@ insufficient or needs reconciliation:
 
 ```sh
 python3 <skill-dir>/scripts/track_work.py maintain --dry-run
-python3 <skill-dir>/scripts/track_work.py maintain --archive-days 14
+python3 <skill-dir>/scripts/track_work.py maintain
 ```
 
-Maintenance behavior:
+Archive behavior comes from the configured archive policy (`archive.enabled`
+and `archive.days`, or `--archive-days` / `--archive` / `--no-archive`
+overrides). Maintenance behavior uses the configured mapped fields and
+lifecycle statuses:
 
-- Closed-completed issues whose Status is not Done are marked Done, and their
-  marked handover is synchronized to Done including when project Status was
-  already updated by native automation.
-- Closed-completed issues marked Done (including those just marked Done) are
-  archived only when their close time is at least the archive window old and
-  their handover synchronized without error.
-- Closed-not-planned issues are reported as skipped, are not marked Done, are
-  not archived, and are corrected to a non-Done status (and matching handover)
-  if native automation marked them Done.
+- Closed-completed issues not in the configured done status are moved to it,
+  and their marked handover is synchronized to that status including when the
+  project field was already updated by native automation.
+- Closed-completed issues in the configured done status (including those just
+  moved there) are archived only when archive is enabled, their close time is
+  at least the configured window old, and their handover synchronized without
+  error.
+- Closed-not-planned issues are reported as skipped, are not marked done, are
+  not archived, and are corrected to a configured non-done status (and matching
+  handover) if native automation marked them done.
 - Open issues are never archived. Open issues (including reopened items found
-  archived or marked Done) are restored to active Backlog tracking; stale
-  handover status is corrected even when the project field was already
-  restored, and later maintenance reconciles other shared fields/markers.
+  archived or marked done) are restored to the configured backlog/restore
+  status; stale handover status is corrected even when the project field was
+  already restored, and later maintenance reconciles other shared
+  fields/markers.
 - Archived completed items are still inspected so stale handovers and failed
   handover updates remain discoverable and retryable on subsequent runs.
 - Issues are never closed, reopened, edited outside the managed handover
-  section or otherwise mutated. The script changes project fields/archive
+  section or otherwise mutated. The script changes mapped project fields/archive
   state and the marked issue handover section.
 - Re-running maintenance is idempotent; a second run performs no duplicate
   field updates, archive calls or unnecessary issue writes.

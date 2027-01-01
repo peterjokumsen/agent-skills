@@ -5,42 +5,33 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from track_work_core import (
-    Config, Handover, IssueInfo, IssueRef, ItemSpec, Project, ProjectField,
-    ProjectItem, REQUIRED_FIELDS, TrackWorkError, error_entry, format_related,
-    one_line, parse_handover, parse_ref, render_handover, safe_text,
-    upsert_handover_body, validate_issue_publication,
+    Config, FIELD_KEYS, FIELD_TYPES, Handover, IssueInfo, IssueRef, ItemSpec,
+    Project, ProjectField, ProjectItem, TrackWorkError, error_entry,
+    format_related, one_line, parse_handover, parse_ref, render_handover,
+    safe_text, upsert_handover_body, validate_issue_publication,
 )
 
-STATUS_FIELD = "Status"
-PRIORITY_FIELD = "Priority"
-WAITING_FIELD = "Waiting on"
-NEXT_ACTION_FIELD = "Next action"
 NOT_RECORDED = "Not recorded"
 NONE_RECORDED = "None recorded"
-FIELD_KEYS = {
-    "status": (STATUS_FIELD, "SINGLE_SELECT"),
-    "priority": (PRIORITY_FIELD, "SINGLE_SELECT"),
-    "waiting_on": (WAITING_FIELD, "SINGLE_SELECT"),
-    "next_action": (NEXT_ACTION_FIELD, "TEXT"),
-    "discussion": ("Discussion", "TEXT"),
-}
 SHARED_KEYS = ("status", "waiting_on", "next_action")
 PROJECT_ONLY_KEYS = ("priority", "discussion")
 RECOVERABLE_KINDS = {"api_error", "timeout", "malformed_response"}
 PLACEHOLDER_VALUES = {NOT_RECORDED.lower(), NONE_RECORDED.lower(), ""}
 
 
-def missing_fields(project: Project) -> List[str]:
+def missing_fields(project: Project, config: Config) -> List[str]:
     missing = []
-    for name, expected in REQUIRED_FIELDS.items():
+    for key in FIELD_KEYS:
+        name = config.fields[key]
+        expected = FIELD_TYPES[key]
         field_obj = project.fields.get(name)
         if field_obj is None or field_obj.data_type != expected:
-            missing.append(name)
+            missing.append(f"{key} ({name})")
     return missing
 
 
-def require_fields(project: Project) -> None:
-    missing = missing_fields(project)
+def require_fields(project: Project, config: Config) -> None:
+    missing = missing_fields(project, config)
     if missing:
         raise TrackWorkError(
             "field_missing",
@@ -49,16 +40,21 @@ def require_fields(project: Project) -> None:
         )
 
 
-def _required_field(project: Project, name: str) -> ProjectField:
-    field_obj = project.fields[name]
+def _required_field(project: Project, config: Config, key: str) -> ProjectField:
+    name = config.fields[key]
+    field_obj = project.fields.get(name)
+    if field_obj is None:
+        raise TrackWorkError("field_missing", f"Project field '{name}' is missing", 2)
     if field_obj.data_type == "SINGLE_SELECT" and not field_obj.options:
         raise TrackWorkError("field_invalid", f"Field '{name}' has no options", 2)
     return field_obj
 
 
-def project_value(project: Project, key: str, value: str) -> Tuple[str, Dict[str, str]]:
-    field_name, expected_type = FIELD_KEYS[key]
-    field_obj = _required_field(project, field_name)
+def project_value(config: Config, project: Project, key: str,
+                  value: str) -> Tuple[str, Dict[str, str]]:
+    field_name = config.fields[key]
+    expected_type = FIELD_TYPES[key]
+    field_obj = _required_field(project, config, key)
     if field_obj.data_type != expected_type:
         raise TrackWorkError("field_invalid", f"Field '{field_name}' has wrong type", 2)
     if expected_type == "TEXT":
@@ -154,7 +150,7 @@ def _conflict_error(context: str, conflicts: List[Dict[str, str]]) -> TrackWorkE
 
 
 def _resolve_shared_fields(
-    spec: Optional[ItemSpec], existing: Optional[Handover],
+    config: Config, spec: Optional[ItemSpec], existing: Optional[Handover],
     item: Optional[ProjectItem], context: str,
     overrides: Optional[Dict[str, Optional[str]]] = None,
 ) -> Tuple[Dict[str, Optional[str]], Dict[str, str]]:
@@ -167,7 +163,7 @@ def _resolve_shared_fields(
             resolved[key] = overrides[key]
             sources[key] = "lifecycle"
             continue
-        field_name = FIELD_KEYS[key][0]
+        field_name = config.fields[key]
         explicit = spec.fields.get(key) if spec is not None else None
         item_value = item.values.get(field_name) if item is not None else None
         handover_value = _handover_value(existing, key)
@@ -205,35 +201,60 @@ def _desired_project_fields_from_shared(
     return {key: value for key, value in shared.items() if value is not None}
 
 
-def _validate_project_fields(project: Optional[Project],
+def _validate_configured_options(config: Config, fields: Dict[str, str]) -> None:
+    option_lists = {
+        "status": config.status_options,
+        "priority": config.priority_options,
+        "waiting_on": config.waiting_on_options,
+    }
+    for key, allowed in option_lists.items():
+        if key not in fields or not allowed:
+            continue
+        value = fields[key]
+        if value not in allowed:
+            field_name = config.fields[key]
+            raise TrackWorkError(
+                "invalid_option",
+                f"Field '{field_name}' value '{value}' is not in configured options: "
+                + ", ".join(allowed),
+                2,
+            )
+
+
+def _validate_project_fields(config: Config, project: Optional[Project],
                              fields: Dict[str, str]) -> None:
-    for key, value in fields.items():
-        if project is not None:
-            project_value(project, key, value)
-        elif key == "priority" and value not in {"P0", "P1", "P2", "P3"}:
-            raise TrackWorkError("invalid_option", f"Priority must be P0-P3: {value}", 2)
+    _validate_configured_options(config, fields)
+    if project is not None:
+        for key, value in fields.items():
+            project_value(config, project, key, value)
 
 
-def _validate_resolved_status(issue: IssueInfo, status: Optional[str]) -> None:
+def _validate_resolved_status(config: Config, issue: IssueInfo,
+                              status: Optional[str]) -> None:
     if status is None:
         return
+    done = config.done_status
     if not issue.closed:
-        if status == "Done":
-            raise TrackWorkError(
-                "validation_error", f"Open issue {issue.ref} cannot be marked Done", 2
-            )
-        return
-    if issue.not_planned:
-        if status == "Done":
+        if status == done:
             raise TrackWorkError(
                 "validation_error",
-                f"Closed not-planned issue {issue.ref} cannot be marked Done",
+                f"Open issue {issue.ref} cannot be marked {done}",
                 2,
             )
         return
-    if status != "Done":
+    if issue.not_planned:
+        if status == done:
+            raise TrackWorkError(
+                "validation_error",
+                f"Closed not-planned issue {issue.ref} cannot be marked {done}",
+                2,
+            )
+        return
+    if status != done:
         raise TrackWorkError(
-            "validation_error", f"Completed closed issue {issue.ref} must use Done status", 2
+            "validation_error",
+            f"Completed closed issue {issue.ref} must use status '{done}'",
+            2,
         )
 
 
@@ -252,15 +273,15 @@ def _choose_item(items: List[ProjectItem]) -> Tuple[Optional[ProjectItem], Optio
     return (active[0] if active else None), (archived[0] if archived else None)
 
 
-def _project_changes(project: Project, item: Optional[ProjectItem],
+def _project_changes(config: Config, project: Project, item: Optional[ProjectItem],
                      desired_fields: Dict[str, str]) -> List[Dict[str, Any]]:
     changes = []
     for key, desired in desired_fields.items():
-        field_name = FIELD_KEYS[key][0]
+        field_name = config.fields[key]
         current = None if item is None else item.values.get(field_name)
         if current == desired:
             continue
-        _name, mutation = project_value(project, key, desired)
+        _name, mutation = project_value(config, project, key, desired)
         changes.append({
             "key": key, "field": field_name, "desired": desired,
             "mutation": mutation, "from": current,
@@ -352,7 +373,7 @@ def _apply_project(
 
 
 def _project_outcome(
-    client: Any, project: Project, spec: ItemSpec, issue: IssueInfo,
+    client: Any, config: Config, project: Project, spec: ItemSpec, issue: IssueInfo,
     existing_items: List[ProjectItem], desired_fields: Dict[str, str],
     dry_run: bool,
 ) -> ProjectOutcome:
@@ -360,7 +381,7 @@ def _project_outcome(
     selected = active or archived
     if active is None and archived is not None and issue.closed:
         return ProjectOutcome("skipped", archived.id, {}, [], "archived_item")
-    changes = _project_changes(project, selected, desired_fields)
+    changes = _project_changes(config, project, selected, desired_fields)
     change_map = {
         change["key"]: {"from": change["from"], "to": change["desired"]}
         for change in changes
@@ -640,10 +661,12 @@ def _preflight(project: Optional[Project], config: Config,
             active, archived = _choose_item(_find_items(project, issue))
             selected = active or archived
         existing = parse_handover(issue.body)
-        shared, _sources = _resolve_shared_fields(spec, existing, selected, issue.ref)
-        _validate_resolved_status(issue, shared.get("status"))
+        shared, _sources = _resolve_shared_fields(
+            config, spec, existing, selected, issue.ref
+        )
+        _validate_resolved_status(config, issue, shared.get("status"))
         desired = _desired_project_fields(spec, shared)
-        _validate_project_fields(project, desired)
+        _validate_project_fields(config, project, desired)
         _plan_issue_sync(issue, existing, spec, shared, config, now)
     if not config.issue_only and project is not None:
         if not project.viewer_can_update:
@@ -721,10 +744,12 @@ def _reconcile_item(client: Any, project: Optional[Project], config: Config,
     selected = active or archived
     try:
         existing = parse_handover(issue.body)
-        shared, sources = _resolve_shared_fields(spec, existing, selected, issue.ref)
-        _validate_resolved_status(issue, shared.get("status"))
+        shared, sources = _resolve_shared_fields(
+            config, spec, existing, selected, issue.ref
+        )
+        _validate_resolved_status(config, issue, shared.get("status"))
         desired = _desired_project_fields(spec, shared)
-        _validate_project_fields(project, desired)
+        _validate_project_fields(config, project, desired)
         plan = _plan_issue_sync(issue, existing, spec, shared, config, now)
     except TrackWorkError as exc:
         return _failed_item_result(issue, project, "reconcile", exc)
@@ -736,7 +761,7 @@ def _reconcile_item(client: Any, project: Optional[Project], config: Config,
     else:
         try:
             outcome = _project_outcome(
-                client, project, spec, issue, selected_items, desired, dry_run
+                client, config, project, spec, issue, selected_items, desired, dry_run
             )
             project_outcome = outcome.as_dict()
         except TrackWorkError as exc:
@@ -805,7 +830,7 @@ def _project_summary(project: Project) -> Dict[str, Any]:
 def reconcile(client: Any, config: Config, specs: List[ItemSpec], project: Optional[Project],
               dry_run: bool, now: Optional[datetime] = None) -> Dict[str, Any]:
     if project is not None:
-        require_fields(project)
+        require_fields(project, config)
     issues = client.resolve_issues([spec.issue for spec in specs])
     moment = now or datetime.now(timezone.utc)
     _preflight(project, config, specs, issues, moment)
@@ -829,7 +854,7 @@ def reconcile(client: Any, config: Config, specs: List[ItemSpec], project: Optio
 
 
 def discover_project(project: Project, config: Config) -> Dict[str, Any]:
-    missing = missing_fields(project)
+    missing = missing_fields(project, config)
     fields = [
         {
             "id": item.id, "name": item.name, "data_type": item.data_type,
@@ -840,6 +865,22 @@ def discover_project(project: Project, config: Config) -> Dict[str, Any]:
     return {
         "ok": True, "command": "discover", "config_sources": config.sources,
         "tracking_label": config.tracking_label,
+        "configuration": {
+            "version": config.version,
+            "tracking_label": config.tracking_label,
+            "fields": dict(config.fields),
+            "lifecycle": {
+                "done_status": config.done_status,
+                "backlog_status": config.backlog_status,
+            },
+            "status_options": list(config.status_options),
+            "priority_options": list(config.priority_options),
+            "waiting_on_options": list(config.waiting_on_options),
+            "archive": {
+                "enabled": config.archive_enabled,
+                "days": config.archive_days,
+            },
+        },
         "project": {
             **_project_summary(project), "public": project.public,
             "viewer_can_update": project.viewer_can_update,
@@ -854,13 +895,30 @@ def _parse_closed_at(value: Optional[str]) -> Optional[datetime]:
 
 
 def maintain(client: Any, project: Project, dry_run: bool,
-             archive_days: int, now: Optional[datetime] = None) -> Dict[str, Any]:
-    if archive_days < 0:
+             archive_days: Optional[int] = None,
+             now: Optional[datetime] = None,
+             config: Optional[Config] = None) -> Dict[str, Any]:
+    if config is None:
+        config = Config(None, None, None, "work-tracked")
+    days = config.archive_days if archive_days is None else archive_days
+    if days < 0:
         raise TrackWorkError("validation_error", "archive-days must be non-negative", 2)
-    require_fields(project)
-    done_option = _required_field(project, "Status").option("Done")
+    require_fields(project, config)
+    status_field = _required_field(project, config, "status")
+    done_option = status_field.option(config.done_status)
     if done_option is None:
-        raise TrackWorkError("invalid_option", "Status field has no 'Done' option", 2)
+        raise TrackWorkError(
+            "invalid_option",
+            f"Status field '{status_field.name}' has no '{config.done_status}' option",
+            2,
+        )
+    backlog_option = status_field.option(config.backlog_status)
+    if backlog_option is None:
+        raise TrackWorkError(
+            "invalid_option",
+            f"Status field '{status_field.name}' has no '{config.backlog_status}' option",
+            2,
+        )
     if not dry_run and not project.viewer_can_update:
         raise TrackWorkError(
             "permission_denied",
@@ -868,7 +926,7 @@ def maintain(client: Any, project: Project, dry_run: bool,
             3,
         )
     moment = now or datetime.now(timezone.utc)
-    cutoff = moment.astimezone(timezone.utc) - timedelta(days=archive_days)
+    cutoff = moment.astimezone(timezone.utc) - timedelta(days=days)
     issue_items = [
         item for item in project.items
         if item.content_type == "ISSUE" and item.issue_url
@@ -898,7 +956,7 @@ def maintain(client: Any, project: Project, dry_run: bool,
             continue
         try:
             item_results = _maintain_item(
-                client, project, item, issue, dry_run, cutoff, moment
+                client, config, project, item, issue, dry_run, cutoff, moment
             )
         except TrackWorkError as exc:
             item_results = [{
@@ -952,25 +1010,27 @@ def _maintain_result(item: ProjectItem, action: str, reason: str = "",
     return result
 
 
-def _maintain_item(client: Any, project: Project, item: ProjectItem,
+def _maintain_item(client: Any, config: Config, project: Project, item: ProjectItem,
                    issue: IssueInfo, dry_run: bool, cutoff: datetime,
                    now: datetime) -> Optional[List[Dict[str, Any]]]:
     state = (issue.state or item.state or "").upper()
     reason = (issue.state_reason if issue.state_reason is not None
               else item.state_reason or "").upper()
     if state == "OPEN":
-        return _maintain_open_item(client, project, item, issue, dry_run, now)
+        return _maintain_open_item(client, config, project, item, issue, dry_run, now)
     if state != "CLOSED":
         return []
     if reason == "NOT_PLANNED":
-        return _maintain_not_planned_item(client, project, item, issue, dry_run, now)
+        return _maintain_not_planned_item(
+            client, config, project, item, issue, dry_run, now
+        )
     if reason != "COMPLETED":
         return [{
             "issue": item.issue_url, "item_id": item.id,
             "action": "skipped", "reason": "unknown_close_reason",
         }]
     return _maintain_closed_completed(
-        client, project, item, issue, dry_run, cutoff, now
+        client, config, project, item, issue, dry_run, cutoff, now
     )
 
 
@@ -1020,30 +1080,31 @@ def _apply_maintenance_mutations(
     return project_errors, issue_errors, applied_fields, handover_updated
 
 
-def _maintain_open_item(client: Any, project: Project, item: ProjectItem,
-                        issue: IssueInfo, dry_run: bool,
+def _maintain_open_item(client: Any, config: Config, project: Project,
+                        item: ProjectItem, issue: IssueInfo, dry_run: bool,
                         now: datetime) -> Optional[List[Dict[str, Any]]]:
     existing = parse_handover(issue.body)
-    project_status = _clean_value(item.values.get("Status"))
+    status_field = config.fields["status"]
+    project_status = _clean_value(item.values.get(status_field))
     needs_unarchive = item.archived
-    needs_status_reset = project_status in (None, "Done")
+    needs_status_reset = project_status in (None, config.done_status)
     handover_status = _clean_value(_handover_value(existing, "status"))
     if needs_unarchive or needs_status_reset:
-        status_override = "Backlog"
-    elif handover_status == "Done":
+        status_override = config.backlog_status
+    elif handover_status == config.done_status:
         status_override = project_status
     else:
         status_override = None
     overrides = {"status": status_override} if status_override is not None else None
     shared, _sources = _resolve_shared_fields(
-        None, existing, item, issue.ref, overrides=overrides
+        config, None, existing, item, issue.ref, overrides=overrides
     )
     desired = _desired_project_fields_from_shared(shared)
-    _validate_project_fields(project, desired)
+    _validate_project_fields(config, project, desired)
     new_body, handover_changed = _maintenance_handover_plan(
         issue, item, existing, shared, now
     )
-    changes = _project_changes(project, item, desired)
+    changes = _project_changes(config, project, item, desired)
     if not (needs_unarchive or needs_status_reset or changes or handover_changed):
         return None
     project_errors, issue_errors, applied_fields, handover_updated = (
@@ -1058,7 +1119,7 @@ def _maintain_open_item(client: Any, project: Project, item: ProjectItem,
         if needs_unarchive:
             actions.append("unarchive")
         if needs_status_reset:
-            actions.append("status_backlog")
+            actions.append("status_restore")
         if project_errors:
             results.append(_maintain_result(
                 item, "failed", "restore_error", errors=project_errors
@@ -1090,16 +1151,18 @@ def _maintain_open_item(client: Any, project: Project, item: ProjectItem,
 
 
 def _not_planned_target_status(
-    project_status: Optional[str], existing: Optional[Handover], context: str,
+    project_status: Optional[str], existing: Optional[Handover],
+    config: Config, context: str,
 ) -> Optional[str]:
     pv = _clean_value(project_status)
     hv = _clean_value(_handover_value(existing, "status"))
-    if pv == "Done" and hv and hv != "Done":
+    done = config.done_status
+    if pv == done and hv and hv != done:
         return hv
-    if hv == "Done" and pv and pv != "Done":
+    if hv == done and pv and pv != done:
         return pv
-    if pv == "Done" or hv == "Done":
-        return "Backlog"
+    if pv == done or hv == done:
+        return config.backlog_status
     if pv == hv:
         return pv
     if pv is None:
@@ -1107,7 +1170,7 @@ def _not_planned_target_status(
     if hv is None:
         return pv
     _value, _source, conflict = _authoritative_value(
-        "status", "Status", None, pv, hv
+        "status", config.fields["status"], None, pv, hv
     )
     if conflict is not None:
         raise _conflict_error(context, [conflict])
@@ -1115,18 +1178,21 @@ def _not_planned_target_status(
 
 
 def _maintain_not_planned_item(
-    client: Any, project: Project, item: ProjectItem,
+    client: Any, config: Config, project: Project, item: ProjectItem,
     issue: IssueInfo, dry_run: bool, now: datetime,
 ) -> List[Dict[str, Any]]:
     existing = parse_handover(issue.body)
-    project_status = _clean_value(item.values.get("Status"))
-    target = _not_planned_target_status(project_status, existing, issue.ref)
+    status_field = config.fields["status"]
+    project_status = _clean_value(item.values.get(status_field))
+    target = _not_planned_target_status(
+        project_status, existing, config, issue.ref
+    )
     shared, _sources = _resolve_shared_fields(
-        None, existing, item, issue.ref, overrides={"status": target}
+        config, None, existing, item, issue.ref, overrides={"status": target}
     )
     desired_existing = {key: value for key, value in shared.items() if value is not None}
-    changes = _project_changes(project, item, desired_existing)
-    _validate_project_fields(project, desired_existing)
+    changes = _project_changes(config, project, item, desired_existing)
+    _validate_project_fields(config, project, desired_existing)
     new_body, handover_changed = _maintenance_handover_plan(
         issue, item, existing, shared, now
     )
@@ -1143,7 +1209,7 @@ def _maintain_not_planned_item(
             item, "failed", "project_error", errors=project_errors
         ))
     elif applied_fields:
-        status_changed = "Status" in applied_fields
+        status_changed = status_field in applied_fields
         action = ("would_correct" if dry_run else "corrected") if status_changed else (
             "would_update_project" if dry_run else "project_updated"
         )
@@ -1166,20 +1232,22 @@ def _maintain_not_planned_item(
 
 
 def _maintain_closed_completed(
-    client: Any, project: Project, item: ProjectItem,
+    client: Any, config: Config, project: Project, item: ProjectItem,
     issue: IssueInfo, dry_run: bool, cutoff: datetime,
     now: datetime,
 ) -> List[Dict[str, Any]]:
     existing = parse_handover(issue.body)
+    status_field = config.fields["status"]
     shared, _sources = _resolve_shared_fields(
-        None, existing, item, issue.ref, overrides={"status": "Done"}
+        config, None, existing, item, issue.ref,
+        overrides={"status": config.done_status},
     )
     desired = _desired_project_fields_from_shared(shared)
-    _validate_project_fields(project, desired)
+    _validate_project_fields(config, project, desired)
     new_body, handover_changed = _maintenance_handover_plan(
         issue, item, existing, shared, now
     )
-    changes = _project_changes(project, item, desired)
+    changes = _project_changes(config, project, item, desired)
     results: List[Dict[str, Any]] = []
     if not changes and not handover_changed:
         project_errors: List[Dict[str, str]] = []
@@ -1192,16 +1260,16 @@ def _maintain_closed_completed(
                 client, project, item, issue, changes, False, new_body, dry_run
             )
         )
-    status_was_done = _clean_value(item.values.get("Status")) == "Done"
+    status_was_done = _clean_value(item.values.get(status_field)) == config.done_status
     if project_errors:
         results.append(_maintain_result(
             item, "failed", "project_error", errors=project_errors
         ))
     elif applied_fields:
-        if not status_was_done and "Status" in applied_fields:
+        if not status_was_done and status_field in applied_fields:
             results.append(_maintain_result(
                 item, "would_mark_done" if dry_run else "marked_done",
-                "completed_issue", field="Status", to="Done",
+                "completed_issue", field=status_field, to=config.done_status,
             ))
         else:
             results.append(_maintain_result(
@@ -1223,7 +1291,7 @@ def _maintain_closed_completed(
             item, "skipped", "missing_or_invalid_closed_at"
         ))
         return results
-    if closed_at <= cutoff and not item.archived:
+    if config.archive_enabled and closed_at <= cutoff and not item.archived:
         if project_errors or issue_errors:
             return results
         action = "would_archive" if dry_run else "archived"

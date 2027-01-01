@@ -42,7 +42,7 @@ def make_project(viewer_can_update=True):
                    ("s_review", "Review"), ("s_action", "Action required"),
                    ("s_blocked", "Blocked"), ("s_done", "Done")],
         "Priority": [("p0", "P0"), ("p1", "P1"), ("p2", "P2"), ("p3", "P3")],
-        "Waiting on": [("w_owner", "Peter"), ("w_agent", "Agent"),
+        "Waiting on": [("w_owner", "Owner"), ("w_agent", "Agent"),
                        ("w_ci", "CI"), ("w_dependency", "Dependency")],
     }
     fields = {
@@ -60,6 +60,52 @@ def make_project(viewer_can_update=True):
         url="https://github.com/users/owner/projects/7", public=False,
         viewer_can_update=viewer_can_update, fields=fields, items=[],
     )
+
+
+def make_custom_project(viewer_can_update=True):
+    options = {
+        "Workflow": [("wf_todo", "Todo"), ("wf_doing", "Doing"),
+                     ("wf_done", "Complete")],
+        "Impact": [("imp_high", "High"), ("imp_medium", "Medium"),
+                   ("imp_low", "Low")],
+        "Responsible": [("resp_team", "Team"), ("resp_external", "External")],
+    }
+    fields = {
+        name: ProjectFieldStub(
+            id=f"custom_{name.lower()}", name=name,
+            data_type="SINGLE_SELECT",
+            options=[OptionStub(oid, oname) for oid, oname in opts],
+        )
+        for name, opts in options.items()
+    }
+    fields["Next step"] = ProjectFieldStub("custom_next_step", "Next step", "TEXT")
+    fields["Notes"] = ProjectFieldStub("custom_notes", "Notes", "TEXT")
+    return ProjectStub(
+        id="PVT_custom", number=9, title="Custom Tracker",
+        url="https://github.com/orgs/acme/projects/9", public=False,
+        viewer_can_update=viewer_can_update, fields=fields, items=[],
+    )
+
+
+CUSTOM_FIELDS = {
+    "status": "Workflow", "priority": "Impact",
+    "next_action": "Next step", "waiting_on": "Responsible",
+    "discussion": "Notes",
+}
+
+
+def custom_config(**overrides):
+    values = dict(
+        owner="acme", selector_type="number", selector=9,
+        tracking_label="custom-track", sources=[], issue_only=False,
+        fields=dict(CUSTOM_FIELDS), done_status="Complete",
+        backlog_status="Todo", status_options=["Todo", "Doing", "Complete"],
+        priority_options=["High", "Medium", "Low"],
+        waiting_on_options=["Team", "External"],
+        archive_days=3, archive_enabled=True,
+    )
+    values.update(overrides)
+    return Config(**values)
 
 
 class OptionStub:
@@ -101,6 +147,9 @@ class FakeClient:
 
     def __init__(self, project, issues, repo_labels=None):
         self.project = project
+        self.extra_projects = {}
+        self.available_projects = None
+        self.list_projects_calls = []
         self.issues = {issue.ref: issue for issue in issues}
         self.repo_labels = {repo: set(names) for repo, names in (repo_labels or {}).items()}
         self.add_calls = 0
@@ -134,10 +183,21 @@ class FakeClient:
                     "title": self.project.title, "url": self.project.url}
         raise TrackWorkError("project_not_found", "Configured GitHub Project was not found", 2)
 
+    def list_projects(self, owner=None):
+        self.list_projects_calls.append(owner)
+        if self.available_projects is not None:
+            return copy.deepcopy(self.available_projects)
+        return [{
+            "id": self.project.id, "number": self.project.number,
+            "title": self.project.title, "url": self.project.url,
+        }]
+
     def get_project(self, project_id):
-        if project_id != self.project.id:
-            raise TrackWorkError("project_not_found", "Project not found", 2)
-        return copy.deepcopy(self.project)
+        if project_id == self.project.id:
+            return copy.deepcopy(self.project)
+        if project_id in self.extra_projects:
+            return copy.deepcopy(self.extra_projects[project_id])
+        raise TrackWorkError("project_not_found", "Project not found", 2)
 
     def resolve_issues(self, refs):
         result = {}
@@ -411,6 +471,185 @@ class ConfigAndPathTests(unittest.TestCase):
         with self.assertRaises(TrackWorkError):
             normalize_related(["https://chat.example/x"])
 
+    def test_versioned_config_custom_fields_lifecycle_options_and_archive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "config.json"
+            self.write_json(path, {
+                "version": 1,
+                "project_url": "https://github.com/orgs/acme/projects/12",
+                "fields": {
+                    "status": "Workflow",
+                    "priority": "Impact",
+                    "next_action": "Next step",
+                    "waiting_on": "Responsible",
+                    "discussion": "Notes",
+                },
+                "lifecycle": {"done_status": "Complete", "backlog_status": "Todo"},
+                "status_options": ["Todo", "Doing", "Complete"],
+                "priority_options": ["High", "Low"],
+                "waiting_on_options": ["Team", "External"],
+                "archive": {"enabled": False, "days": 5},
+            })
+            args = {"config": str(path), "owner": None, "project": None,
+                    "project_number": None, "project_url": None}
+            config = resolve_config(args, cwd=root, env=test_env(root))
+            self.assertEqual(config.owner, "acme")
+            self.assertEqual((config.selector_type, config.selector), ("number", 12))
+            self.assertEqual(config.tracking_label, "work-tracked")
+            self.assertEqual(config.fields, {
+                "status": "Workflow", "priority": "Impact",
+                "next_action": "Next step", "waiting_on": "Responsible",
+                "discussion": "Notes",
+            })
+            self.assertEqual((config.done_status, config.backlog_status),
+                             ("Complete", "Todo"))
+            self.assertEqual(config.status_options, ["Todo", "Doing", "Complete"])
+            self.assertEqual(config.priority_options, ["High", "Low"])
+            self.assertEqual(config.waiting_on_options, ["Team", "External"])
+            self.assertEqual((config.archive_days, config.archive_enabled), (5, False))
+            self.assertEqual(config.version, 1)
+
+    def test_versioned_config_precedence_and_nested_layer_merging(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = root / "repo"
+            (repo / ".git").mkdir(parents=True)
+            xdg = root / "xdg"
+            self.write_json(xdg / "track-work" / "config.json", {
+                "version": 1, "owner": "owner", "project": "Global",
+                "tracking_label": "global-track",
+                "fields": {"status": "GlobalStatus", "waiting_on": "GlobalWaiting"},
+                "lifecycle": {"done_status": "GlobalDone", "backlog_status": "GlobalBacklog"},
+                "priority_options": ["G1", "G2"],
+                "waiting_on_options": ["GParty"],
+                "archive": {"days": 20, "enabled": False},
+            })
+            self.write_json(repo / ".github" / "track-work.json", {
+                "version": 1,
+                "fields": {"waiting_on": "RepoWaiting"},
+                "lifecycle": {"backlog_status": "RepoQueued"},
+                "priority_options": ["R1"],
+                "archive": {"days": 10},
+            })
+            env = test_env(root)
+            env["XDG_CONFIG_HOME"] = str(xdg)
+            env["TRACK_WORK_PROJECT"] = "EnvProject"
+            env["TRACK_WORK_TRACKING_LABEL"] = "env-track"
+            env["TRACK_WORK_STATUS_FIELD"] = "EnvStatus"
+            env["TRACK_WORK_DONE_STATUS"] = "EnvDone"
+            env["TRACK_WORK_WAITING_ON_OPTIONS"] = "E1,E2"
+            env["TRACK_WORK_ARCHIVE_ENABLED"] = "true"
+            args = {
+                "config": None, "owner": None, "project": "CliProject",
+                "project_number": None, "project_url": None,
+                "tracking_label": "cli-track",
+                "waiting_on_field": "CliWaiting",
+                "backlog_status": "CliQueued",
+                "priority_options": ["C1", "C2"],
+                "waiting_on_options": ["CliParty"],
+                "archive_days": 3,
+            }
+            config = resolve_config(args, cwd=repo, env=env)
+            self.assertEqual((config.owner, config.selector), ("owner", "CliProject"))
+            self.assertEqual(config.tracking_label, "cli-track")
+            self.assertEqual(config.fields["status"], "EnvStatus")
+            self.assertEqual(config.fields["waiting_on"], "CliWaiting")
+            self.assertEqual(config.fields["next_action"], "Next action")
+            self.assertEqual((config.done_status, config.backlog_status),
+                             ("EnvDone", "CliQueued"))
+            self.assertEqual(config.priority_options, ["C1", "C2"])
+            self.assertEqual(config.waiting_on_options, ["CliParty"])
+            self.assertEqual((config.archive_days, config.archive_enabled), (3, True))
+            self.assertTrue(any(source.startswith("env:") for source in config.sources))
+            self.assertIn("cli:project", config.sources)
+
+    def test_legacy_unversioned_config_and_env_validation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "legacy.json"
+            self.write_json(path, {
+                "owner": "owner", "project": "Legacy Title",
+                "tracking_label": "legacy-track",
+            })
+            args = {"config": str(path), "owner": None, "project": None,
+                    "project_number": None, "project_url": None}
+            config = resolve_config(args, cwd=root, env=test_env(root))
+            self.assertEqual(config.tracking_label, "legacy-track")
+            self.assertEqual(config.fields["status"], "Status")
+            self.assertEqual((config.done_status, config.backlog_status),
+                             ("Done", "Backlog"))
+            self.assertEqual((config.archive_days, config.archive_enabled), (14, True))
+            self.assertEqual((config.status_options, config.priority_options,
+                              config.waiting_on_options), ([], [], []))
+            bad_env = test_env(root)
+            bad_env.update({
+                "TRACK_WORK_OWNER": "owner", "TRACK_WORK_PROJECT": "T",
+                "TRACK_WORK_ARCHIVE_DAYS": "not-a-number",
+            })
+            args = {"config": None, "owner": None, "project": None,
+                    "project_number": None, "project_url": None}
+            with self.assertRaises(TrackWorkError) as ctx:
+                resolve_config(args, cwd=root, env=bad_env)
+            self.assertEqual(ctx.exception.kind, "config_invalid")
+
+    def test_versioned_config_rejects_malformed_or_ambiguous_settings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bad_cases = [
+                {"version": 2, "owner": "owner", "project": "T"},
+                {"version": "1", "owner": "owner", "project": "T"},
+                {"owner": "owner", "project": "T", "fields": {"status": "State"}},
+                {"version": 1, "owner": "owner", "project": "T", "unknown": 1},
+                {"version": 1, "owner": "owner", "project": "T",
+                 "fields": {"status": "Shared", "priority": "Shared"}},
+                {"version": 1, "owner": "owner", "project": "T",
+                 "fields": {"unsupported": "State"}},
+                {"version": 1, "owner": "owner", "project": "T",
+                 "lifecycle": {"done_status": "Same", "backlog_status": "Same"}},
+                {"version": 1, "owner": "owner", "project": "T",
+                 "status_options": ["Open"], "lifecycle": {"done_status": "Done"}},
+                {"version": 1, "owner": "owner", "project": "T",
+                 "priority_options": ["High", "High"]},
+                {"version": 1, "owner": "owner", "project": "T",
+                 "archive": {"days": -1}},
+                {"version": 1, "owner": "owner", "project": "T",
+                 "archive": {"enabled": "yes"}},
+                {"version": 1, "owner": "owner", "project": "T",
+                 "archive": {"retention": 1}},
+                {"version": 1, "owner": "owner", "project": "T",
+                 "lifecycle": {"done_status": "Done", "extra": "X"}},
+                {"version": 1, "owner": "owner", "project": "T", "token": "secret"},
+            ]
+            for index, data in enumerate(bad_cases):
+                with self.subTest(index=index, data=data):
+                    path = root / f"bad-{index}.json"
+                    self.write_json(path, data)
+                    args = {"config": str(path), "owner": None, "project": None,
+                            "project_number": None, "project_url": None}
+                    with self.assertRaises(TrackWorkError) as ctx:
+                        resolve_config(args, cwd=root, env=test_env(root))
+                    self.assertEqual(ctx.exception.kind, "config_invalid")
+
+    def test_personal_and_organization_project_urls(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for url, expected_owner, expected_number in (
+                ("https://github.com/users/alice/projects/12", "alice", 12),
+                ("https://github.com/orgs/acme/projects/9", "acme", 9),
+            ):
+                args = {"config": None, "owner": None, "project": None,
+                        "project_number": None, "project_url": url}
+                config = resolve_config(args, cwd=root, env=test_env(root))
+                self.assertEqual((config.owner, config.selector_type, config.selector),
+                                 (expected_owner, "number", expected_number))
+            args = {"config": None, "owner": "other", "project": None,
+                    "project_number": None,
+                    "project_url": "https://github.com/orgs/acme/projects/9"}
+            with self.assertRaises(TrackWorkError) as ctx:
+                resolve_config(args, cwd=root, env=test_env(root))
+            self.assertEqual(ctx.exception.kind, "config_invalid")
+
 
 class ReconcileSyncTests(unittest.TestCase):
     def setUp(self):
@@ -422,7 +661,7 @@ class ReconcileSyncTests(unittest.TestCase):
 
     def cfg(self, **kwargs):
         values = dict(owner="owner", selector_type="title", selector="Tracker",
-                      tracking_label="development-hq", sources=[], issue_only=False)
+                      tracking_label="work-tracked", sources=[], issue_only=False)
         values.update(kwargs)
         return Config(**values)
 
@@ -445,7 +684,7 @@ class ReconcileSyncTests(unittest.TestCase):
         self.assertTrue(applied["ok"])
         self.assertEqual(applied["summary"]["synced"], 1)
         self.assertEqual(self.client.add_calls, 1)
-        self.assertEqual(self.client.label_add_calls[0][1], ["development-hq"])
+        self.assertEqual(self.client.label_add_calls[0][1], ["work-tracked"])
         body = self.client.issues["owner/a#1"].body
         self.assertEqual(body.count(HANDOVER_START), 1)
         self.assertIn("**Status:** In progress", body)
@@ -473,7 +712,7 @@ class ReconcileSyncTests(unittest.TestCase):
         self.client.issues["owner/a#1"].body = first + "Human footer\n"
         self.run_sync([item], now=NOW + timedelta(hours=1))
         self.assertEqual(self.client.issues["owner/a#1"].body, first + "Human footer\n")
-        updated = make_spec("owner/a#1", status="Review", waiting_on="Peter",
+        updated = make_spec("owner/a#1", status="Review", waiting_on="Owner",
                             next_action="Review PR", blockers="Awaiting review")
         self.run_sync([updated], now=NOW + timedelta(hours=2))
         body = self.client.issues["owner/a#1"].body
@@ -516,7 +755,7 @@ class ReconcileSyncTests(unittest.TestCase):
         self.assertEqual(report["results"][0]["project"]["action"], "skipped_issue_only")
         self.assertEqual(report["results"][0]["issue_metadata"]["action"], "updated")
         self.assertIn("**Status:** In progress", self.client.issues["owner/a#1"].body)
-        self.assertIn("development-hq", self.client.issues["owner/a#1"].labels)
+        self.assertIn("work-tracked", self.client.issues["owner/a#1"].labels)
 
     def test_project_permission_requires_explicit_issue_only_retry(self):
         self.project.viewer_can_update = False
@@ -571,21 +810,21 @@ class ReconcileSyncTests(unittest.TestCase):
         self.assertIn("**Outstanding findings or blockers:** None recorded", body)
 
     def test_partial_update_preserves_unspecified_project_and_handover_fields(self):
-        self.run_sync([make_spec("owner/a#1", status="Review", waiting_on="Peter",
+        self.run_sync([make_spec("owner/a#1", status="Review", waiting_on="Owner",
                                  next_action="Review PR", related=["#2"],
                                  blockers="Awaiting review")])
         item_id = self.project.items[0].id
-        self.client.issues["owner/a#1"].labels.append("development-hq")
+        self.client.issues["owner/a#1"].labels.append("work-tracked")
         before = self.client.issues["owner/a#1"].body
         report = self.run_sync([make_spec("owner/a#1", next_action="Address comments")])
         self.assertTrue(report["ok"])
         values = self.client.project.items[0].values
         self.assertEqual(values["Status"], "Review")
-        self.assertEqual(values["Waiting on"], "Peter")
+        self.assertEqual(values["Waiting on"], "Owner")
         self.assertEqual(values["Next action"], "Address comments")
         body = self.client.issues["owner/a#1"].body
         self.assertIn("**Status:** Review", body)
-        self.assertIn("**Waiting on:** Peter", body)
+        self.assertIn("**Waiting on:** Owner", body)
         self.assertIn("**Next action:** Address comments", body)
         self.assertIn("**Related issues and PRs:** #2", body)
         self.assertNotEqual(body, before)
@@ -666,7 +905,7 @@ class ReconcileSyncTests(unittest.TestCase):
         self.client.fail_label_permission = False
         retry = self.run_sync([item])
         self.assertTrue(retry["ok"])
-        self.assertIn("development-hq", self.client.issues["owner/a#1"].labels)
+        self.assertIn("work-tracked", self.client.issues["owner/a#1"].labels)
 
     def test_ambiguous_unarchive_and_concurrent_human_edit_are_safe(self):
         reopened = make_issue("owner/e", 5, state="OPEN", state_reason="REOPENED",
@@ -706,7 +945,7 @@ class ReconcileSyncTests(unittest.TestCase):
 
     def _seed_item_with_handover(self, values, handover):
         issue = self.client.issues["owner/a#1"]
-        issue.labels = ["development-hq"]
+        issue.labels = ["work-tracked"]
         issue.body = f"Human intro\n\n{handover}"
         item = ItemStub("item-a", issue, values)
         self.project.items.append(item)
@@ -719,7 +958,7 @@ class ReconcileSyncTests(unittest.TestCase):
                           waiting_on="Agent", last_update="2026-12-20T00:00:00Z"),
         )
         issue_only = self.run_sync([
-            make_spec("owner/a#1", status="Review", waiting_on="Peter",
+            make_spec("owner/a#1", status="Review", waiting_on="Owner",
                       next_action="New action")
         ], issue_only=True, now=NOW)
         self.assertTrue(issue_only["ok"])
@@ -736,14 +975,14 @@ class ReconcileSyncTests(unittest.TestCase):
                           self.client.body_calls, self.client.label_add_calls),
                          (0, [], [], []))
         explicit = make_spec(
-            "owner/a#1", status="Review", waiting_on="Peter", next_action="New action"
+            "owner/a#1", status="Review", waiting_on="Owner", next_action="New action"
         )
         report = self.run_sync([explicit], now=NOW + timedelta(hours=2))
         self.assertTrue(report["ok"])
         values = self.project.items[0].values
         self.assertEqual(values["Status"], "Review")
         self.assertEqual(values["Next action"], "New action")
-        self.assertEqual(values["Waiting on"], "Peter")
+        self.assertEqual(values["Waiting on"], "Owner")
         self.assertEqual({call[0] for call in self.client.set_calls},
                          {"Status", "Next action", "Waiting on"})
         self.assertEqual(self.client.body_calls, [])
@@ -804,7 +1043,7 @@ class ReconcileSyncTests(unittest.TestCase):
 
     def test_conflict_diagnostics_include_values_and_explicit_options(self):
         issue, item = self._seed_item_with_handover(
-            {"Status": "Review", "Next action": "Project action", "Waiting on": "Peter"},
+            {"Status": "Review", "Next action": "Project action", "Waiting on": "Owner"},
             handover_body(status="In progress", next_action="Handover action",
                           waiting_on="Agent"),
         )
@@ -818,7 +1057,7 @@ class ReconcileSyncTests(unittest.TestCase):
             "Status", "Next action", "Waiting on",
             "project='Review'", "handover='In progress'",
             "project='Project action'", "handover='Handover action'",
-            "project='Peter'", "handover='Agent'",
+            "project='Owner'", "handover='Agent'",
             "--status", "--next-action", "--waiting-on",
             "reconcile plan key", "No writes were made",
         ):
@@ -864,7 +1103,7 @@ class ReconcileSyncTests(unittest.TestCase):
 
     def test_concurrent_human_edit_between_read_and_write_fails_closed(self):
         issue = self.client.issues["owner/a#1"]
-        issue.labels = ["development-hq"]
+        issue.labels = ["work-tracked"]
         issue.body = "Human intro\n"
 
         def human_edit(client):
@@ -872,7 +1111,7 @@ class ReconcileSyncTests(unittest.TestCase):
 
         self.client.get_issue_hook_at = 2
         self.client.get_issue_hook_at_hook = human_edit
-        item = make_spec("owner/a#1", status="Review", waiting_on="Peter",
+        item = make_spec("owner/a#1", status="Review", waiting_on="Owner",
                          next_action="Review change")
         report = self.run_sync([item], issue_only=True)
         self.assertFalse(report["ok"])
@@ -890,7 +1129,7 @@ class ReconcileSyncTests(unittest.TestCase):
 
     def test_concurrent_agent_update_and_malformed_markers_fail_closed(self):
         issue = self.client.issues["owner/a#1"]
-        issue.labels = ["development-hq"]
+        issue.labels = ["work-tracked"]
         original = handover_body(status="In progress", next_action="Act",
                                  waiting_on="Agent")
         issue.body = f"Human intro\n\n{original}\n"
@@ -904,7 +1143,7 @@ class ReconcileSyncTests(unittest.TestCase):
         self.client.get_issue_hook_at = 2
         self.client.get_issue_hook_at_hook = other_agent
         report = self.run_sync([
-            make_spec("owner/a#1", status="Review", waiting_on="Peter",
+            make_spec("owner/a#1", status="Review", waiting_on="Owner",
                       next_action="Act")
         ], issue_only=True)
         self.assertFalse(report["ok"])
@@ -922,7 +1161,7 @@ class ReconcileSyncTests(unittest.TestCase):
         self.client.get_issue_hook_at = 2
         self.client.get_issue_hook_at_hook = corrupt_markers
         report = self.run_sync([
-            make_spec("owner/a#1", status="Review", waiting_on="Peter",
+            make_spec("owner/a#1", status="Review", waiting_on="Owner",
                       next_action="Act")
         ], issue_only=True)
         self.assertFalse(report["ok"])
@@ -935,7 +1174,7 @@ class MaintainTests(unittest.TestCase):
     def setUp(self):
         self.project = make_project()
         self.client = FakeClient(self.project, [])
-        self.config = Config("owner", "title", "Tracker", "development-hq", [], False)
+        self.config = Config("owner", "title", "Tracker", "work-tracked", [], False)
 
     def iso_days_ago(self, days):
         return (NOW - timedelta(days=days)).isoformat().replace("+00:00", "Z")
@@ -1192,6 +1431,140 @@ class MaintainTests(unittest.TestCase):
         self.assertEqual((self.client.set_calls, self.client.body_calls), before)
 
 
+class CustomProjectConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.issue = make_issue("owner/a", 1)
+        self.project = make_custom_project()
+        self.client = FakeClient(self.project, [self.issue])
+        self.config = custom_config()
+
+    def run_sync(self, specs, config=None, dry_run=False):
+        active = config or self.config
+        project = None if active.issue_only else self.client.get_project(self.project.id)
+        return reconcile(self.client, active, specs, project, dry_run, now=NOW)
+
+    def test_custom_field_mappings_options_and_handover_reconcile_idempotently(self):
+        spec = make_spec(
+            "owner/a#1", status="Doing", priority="High", waiting_on="Team",
+            next_action="Ship", discussion="https://example.com/thread/1",
+            related=["#2"], blockers="None",
+        )
+        report = self.run_sync([spec])
+        self.assertTrue(report["ok"])
+        values = self.project.items[0].values
+        self.assertEqual(values["Workflow"], "Doing")
+        self.assertEqual(values["Impact"], "High")
+        self.assertEqual(values["Responsible"], "Team")
+        self.assertEqual(values["Next step"], "Ship")
+        self.assertEqual(values["Notes"], "https://example.com/thread/1")
+        self.assertEqual({call[0] for call in self.client.set_calls},
+                         {"Workflow", "Impact", "Responsible", "Next step", "Notes"})
+        body = self.client.issues["owner/a#1"].body
+        self.assertIn("**Status:** Doing", body)
+        self.assertIn("**Next action:** Ship", body)
+        self.assertIn("**Waiting on:** Team", body)
+        self.assertNotIn("example.com/thread", body)
+        self.assertEqual(self.client.label_add_calls[0][1], ["custom-track"])
+        before = (self.client.add_calls, list(self.client.set_calls),
+                  list(self.client.body_calls), list(self.client.label_add_calls))
+        rerun = self.run_sync([spec])
+        self.assertTrue(rerun["ok"])
+        self.assertEqual(rerun["summary"]["unchanged"], 1)
+        self.assertEqual((self.client.add_calls, self.client.set_calls,
+                          self.client.body_calls, self.client.label_add_calls), before)
+
+    def test_custom_option_lists_validate_issue_only_and_project_updates(self):
+        invalid_cases = [
+            (make_spec("owner/a#1", priority="P1"), "Impact"),
+            (make_spec("owner/a#1", waiting_on="Owner"), "Responsible"),
+            (make_spec("owner/a#1", status="Review"), "Workflow"),
+        ]
+        for spec, field_name in invalid_cases:
+            with self.subTest(fields=spec.fields):
+                with self.assertRaises(TrackWorkError) as ctx:
+                    self.run_sync([spec], config=custom_config(issue_only=True))
+                self.assertEqual(ctx.exception.kind, "invalid_option")
+                self.assertIn(field_name, ctx.exception.message)
+                self.assertIn("configured options", ctx.exception.message)
+        valid = make_spec("owner/a#1", status="Doing", priority="Medium",
+                          waiting_on="External", next_action="Act")
+        issue_only = self.run_sync([valid], config=custom_config(issue_only=True))
+        self.assertTrue(issue_only["ok"])
+        body = self.client.issues["owner/a#1"].body
+        self.assertIn("**Status:** Doing", body)
+        self.assertIn("**Waiting on:** External", body)
+        self.assertEqual(self.client.set_calls, [])
+
+    def test_custom_lifecycle_statuses_drive_state_rules_and_maintenance(self):
+        closed = make_issue("owner/c", 3, state="CLOSED", state_reason="COMPLETED",
+                            closed_at=(NOW - timedelta(days=4)).isoformat().replace("+00:00", "Z"))
+        not_planned = make_issue("owner/d", 4, state="CLOSED", state_reason="NOT_PLANNED",
+                                 closed_at=(NOW - timedelta(days=30)).isoformat().replace("+00:00", "Z"))
+        reopened = make_issue("owner/e", 5, state="OPEN", state_reason="REOPENED")
+        for issue in (closed, not_planned, reopened):
+            self.client.issues[issue.ref] = issue
+        self.project.items.extend([
+            ItemStub("item-closed", closed, {"Workflow": "Doing"}),
+            ItemStub("item-not-planned", not_planned, {"Workflow": "Complete"}),
+            ItemStub("item-reopened", reopened, {"Workflow": "Complete"},
+                     archived=True),
+        ])
+        self.client.issues[closed.ref].body = handover_body(
+            status="Doing", next_action="Ship", waiting_on="Team"
+        )
+        self.client.issues[not_planned.ref].body = handover_body(
+            status="Complete", next_action="Drop", waiting_on="Team"
+        )
+        self.client.issues[reopened.ref].body = handover_body(
+            status="Complete", next_action="Resume", waiting_on="Team"
+        )
+        for spec in (
+            make_spec("owner/c#3", status="Doing"),
+            make_spec("owner/a#1", status="Complete"),
+            make_spec("owner/d#4", status="Complete"),
+        ):
+            with self.subTest(fields=spec.fields):
+                with self.assertRaises(TrackWorkError) as ctx:
+                    self.run_sync([spec])
+                self.assertEqual(ctx.exception.kind, "validation_error")
+                self.assertIn("Complete", ctx.exception.message)
+        report = maintain(
+            self.client, self.client.get_project(self.project.id), False,
+            archive_days=None, now=NOW, config=self.config,
+        )
+        self.assertTrue(report["ok"])
+        items = {item.id: item for item in self.project.items}
+        self.assertEqual(items["item-closed"].values["Workflow"], "Complete")
+        self.assertTrue(items["item-closed"].archived)
+        self.assertIn("**Status:** Complete",
+                      self.client.issues[closed.ref].body)
+        self.assertEqual(items["item-not-planned"].values["Workflow"], "Todo")
+        self.assertFalse(items["item-not-planned"].archived)
+        self.assertIn("**Status:** Todo",
+                      self.client.issues[not_planned.ref].body)
+        self.assertEqual(items["item-reopened"].values["Workflow"], "Todo")
+        self.assertFalse(items["item-reopened"].archived)
+        self.assertIn("**Status:** Todo",
+                      self.client.issues[reopened.ref].body)
+        disabled_issue = make_issue(
+            "owner/f", 6, state="CLOSED", state_reason="COMPLETED",
+            closed_at=(NOW - timedelta(days=30)).isoformat().replace("+00:00", "Z"),
+        )
+        self.client.issues[disabled_issue.ref] = disabled_issue
+        self.project.items.append(ItemStub("item-disabled", disabled_issue,
+                                           {"Workflow": "Doing"}))
+        disabled = maintain(
+            self.client, self.client.get_project(self.project.id), False,
+            archive_days=None, now=NOW,
+            config=custom_config(archive_enabled=False, archive_days=0),
+        )
+        self.assertTrue(disabled["ok"])
+        disabled_item = next(item for item in self.project.items
+                             if item.id == "item-disabled")
+        self.assertEqual(disabled_item.values["Workflow"], "Complete")
+        self.assertFalse(disabled_item.archived)
+
+
 class CliAndGithubTests(unittest.TestCase):
     def fake_gh(self, temp, responses):
         script = Path(temp) / "gh"
@@ -1402,8 +1775,13 @@ class CliAndGithubTests(unittest.TestCase):
                 client=client, cwd=root, env=test_env(root), now=NOW,
             )
             self.assertFalse(report["project"]["ready"])
-            self.assertIn("Discussion", report["project"]["missing_fields"])
-            self.assertEqual(report["tracking_label"], "development-hq")
+            self.assertIn("discussion (Discussion)", report["project"]["missing_fields"])
+            self.assertEqual(report["tracking_label"], "work-tracked")
+            self.assertEqual(report["configuration"]["fields"]["discussion"], "Discussion")
+            self.assertEqual(report["configuration"]["lifecycle"],
+                             {"done_status": "Done", "backlog_status": "Backlog"})
+            self.assertEqual(report["configuration"]["archive"],
+                             {"enabled": True, "days": 14})
 
     def test_cli_rejects_duplicate_or_invalid_update_input(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1422,6 +1800,267 @@ class CliAndGithubTests(unittest.TestCase):
             with self.assertRaises(TrackWorkError) as ctx:
                 cli._cli_specs(bad_related_args)
             self.assertEqual(ctx.exception.kind, "validation_error")
+
+    def test_missing_config_noninteractive_discovers_projects_and_errors(self):
+        project = make_project()
+        client = FakeClient(project, [])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with self.assertRaises(TrackWorkError) as ctx:
+                cli.run(["discover"], client=client, cwd=root,
+                        env=test_env(root), interactive=False)
+            self.assertEqual(ctx.exception.kind, "configuration_missing")
+            message = ctx.exception.message
+            self.assertIn("Tracker", message)
+            self.assertIn(project.url, message)
+            self.assertIn("setup", message)
+            self.assertIn("Non-interactive", message)
+            self.assertEqual(client.list_projects_calls, [None])
+            self.assertEqual((client.add_calls, client.set_calls,
+                              client.body_calls), (0, [], []))
+            with self.assertRaises(TrackWorkError):
+                cli.run(["discover", "--owner", "acme"], client=client, cwd=root,
+                        env=test_env(root), interactive=False)
+            self.assertEqual(client.list_projects_calls[-1], "acme")
+
+    def test_setup_interactive_discovers_selects_and_saves_global_config(self):
+        project = make_project()
+        other = make_project()
+        other.id, other.number = "PVT_other", 9
+        other.title = "Other Tracker"
+        other.url = "https://github.com/orgs/acme/projects/9"
+        client = FakeClient(project, [])
+        client.extra_projects[other.id] = other
+        client.available_projects = [
+            {"id": project.id, "number": project.number,
+             "title": project.title, "url": project.url},
+            {"id": other.id, "number": other.number,
+             "title": other.title, "url": other.url},
+        ]
+        answers = iter(["2", "y"])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = test_env(root)
+            report = cli.run(
+                ["setup"], client=client, cwd=root, env=env,
+                interactive=True, input_fn=lambda _prompt: next(answers),
+            )
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["command"], "setup")
+            self.assertTrue(report["saved"])
+            self.assertEqual(report["project"]["number"], 9)
+            self.assertEqual(len(report["available_projects"]), 2)
+            config_path = Path(env["XDG_CONFIG_HOME"]) / "track-work" / "config.json"
+            self.assertEqual(report["config_path"], str(config_path))
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["version"], 1)
+            self.assertEqual(saved["project_url"], other.url)
+            self.assertEqual(saved["tracking_label"], "work-tracked")
+            self.assertEqual(saved["fields"], {
+                "status": "Status", "priority": "Priority",
+                "next_action": "Next action", "waiting_on": "Waiting on",
+                "discussion": "Discussion",
+            })
+            self.assertEqual(saved["lifecycle"],
+                             {"done_status": "Done", "backlog_status": "Backlog"})
+            self.assertEqual(saved["archive"], {"enabled": True, "days": 14})
+            self.assertEqual((client.add_calls, client.set_calls,
+                              client.body_calls), (0, [], []))
+
+    def test_setup_interactive_prompts_missing_fields_and_lifecycle(self):
+        project = make_custom_project()
+        client = FakeClient(project, [])
+        answers = iter(["1", "1", "1", "3", "1", "y"])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = test_env(root)
+            report = cli.run(
+                ["setup"], client=client, cwd=root, env=env,
+                interactive=True, input_fn=lambda _prompt: next(answers),
+            )
+            self.assertTrue(report["saved"])
+            config_path = Path(env["XDG_CONFIG_HOME"]) / "track-work" / "config.json"
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["fields"], CUSTOM_FIELDS)
+            self.assertEqual(saved["lifecycle"],
+                             {"done_status": "Complete", "backlog_status": "Todo"})
+            self.assertEqual(saved["project_url"], project.url)
+            self.assertEqual((client.add_calls, client.set_calls,
+                              client.body_calls), (0, [], []))
+
+    def test_setup_interactive_declines_save_and_regular_command_can_auto_setup(self):
+        project = make_project()
+        client = FakeClient(project, [])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = test_env(root)
+            report = cli.run(
+                ["setup"], client=client, cwd=root, env=env,
+                interactive=True, input_fn=lambda _prompt: "n",
+            )
+            self.assertFalse(report["saved"])
+            self.assertIn("save_hint", report)
+            config_path = Path(env["XDG_CONFIG_HOME"]) / "track-work" / "config.json"
+            self.assertFalse(config_path.exists())
+            discovered = cli.run(
+                ["discover"], client=client, cwd=root, env=env,
+                interactive=True, input_fn=lambda _prompt: "n",
+            )
+            self.assertEqual(discovered["command"], "discover")
+            self.assertTrue(discovered["project"]["ready"])
+            self.assertFalse(config_path.exists())
+
+    def test_setup_noninteractive_saves_explicit_selector_and_errors(self):
+        project = make_project()
+        client = FakeClient(project, [])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = test_env(root)
+            config_path = Path(env["XDG_CONFIG_HOME"]) / "track-work" / "config.json"
+            report = cli.run(
+                ["setup", "--project-url", project.url, "--non-interactive",
+                 "--save"],
+                client=client, cwd=root, env=env, interactive=False,
+            )
+            self.assertTrue(report["saved"])
+            self.assertTrue(config_path.exists())
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["project_url"], project.url)
+            self.assertEqual((client.add_calls, client.set_calls,
+                              client.body_calls), (0, [], []))
+            config_path.unlink()
+
+            other = make_project()
+            other.id, other.number = "PVT_other", 9
+            other.title = "Other Tracker"
+            other.url = "https://github.com/users/owner/projects/9"
+            client.available_projects = [
+                {"id": project.id, "number": project.number,
+                 "title": project.title, "url": project.url},
+                {"id": other.id, "number": other.number,
+                 "title": other.title, "url": other.url},
+            ]
+            client.extra_projects[other.id] = other
+            with self.assertRaises(TrackWorkError) as ctx:
+                cli.run(["setup", "--non-interactive"], client=client,
+                        cwd=root, env=env, interactive=False)
+            self.assertEqual(ctx.exception.kind, "configuration_missing")
+            self.assertIn("Other Tracker", ctx.exception.message)
+
+    def test_setup_noninteractive_custom_fields_and_lifecycle_validation(self):
+        project = make_custom_project()
+        client = FakeClient(project, [])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = test_env(root)
+            config_path = Path(env["XDG_CONFIG_HOME"]) / "track-work" / "config.json"
+            with self.assertRaises(TrackWorkError) as ctx:
+                cli.run(
+                    ["setup", "--project-url", project.url,
+                     "--non-interactive", "--save"],
+                    client=client, cwd=root, env=env, interactive=False,
+                )
+            self.assertEqual(ctx.exception.kind, "field_mapping_required")
+            self.assertIn("Workflow", ctx.exception.message)
+            self.assertIn("--status-field", ctx.exception.message)
+            self.assertFalse(config_path.exists())
+            field_flags = [
+                "--project-url", project.url, "--non-interactive", "--save",
+                "--status-field", "Workflow", "--priority-field", "Impact",
+                "--next-action-field", "Next step",
+                "--waiting-on-field", "Responsible",
+                "--discussion-field", "Notes",
+            ]
+            with self.assertRaises(TrackWorkError) as ctx:
+                cli.run(["setup"] + field_flags, client=client,
+                        cwd=root, env=env, interactive=False)
+            self.assertEqual(ctx.exception.kind, "invalid_option")
+            self.assertIn("Complete", ctx.exception.message)
+            self.assertIn("Todo", ctx.exception.message)
+            report = cli.run(
+                ["setup"] + field_flags + [
+                    "--done-status", "Complete", "--backlog-status", "Todo",
+                ],
+                client=client, cwd=root, env=env, interactive=False,
+            )
+            self.assertTrue(report["saved"])
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["fields"], CUSTOM_FIELDS)
+            self.assertEqual(saved["lifecycle"],
+                             {"done_status": "Complete", "backlog_status": "Todo"})
+            self.assertEqual((client.add_calls, client.set_calls,
+                              client.body_calls), (0, [], []))
+
+    def test_setup_save_refuses_overwrite_without_force_and_rejects_symlink(self):
+        project = make_project()
+        client = FakeClient(project, [])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = test_env(root)
+            config_dir = Path(env["XDG_CONFIG_HOME"]) / "track-work"
+            config_dir.mkdir(parents=True)
+            config_path = config_dir / "config.json"
+            config_path.write_text(json.dumps({
+                "version": 1, "project_url": project.url,
+                "tracking_label": "old-label",
+            }), encoding="utf-8")
+            with self.assertRaises(TrackWorkError) as ctx:
+                cli.run(
+                    ["setup", "--project-url", project.url,
+                     "--non-interactive", "--save"],
+                    client=client, cwd=root, env=env, interactive=False,
+                )
+            self.assertEqual(ctx.exception.kind, "config_exists")
+            self.assertIn("old-label", config_path.read_text(encoding="utf-8"))
+            report = cli.run(
+                ["setup", "--project-url", project.url,
+                 "--non-interactive", "--save", "--force"],
+                client=client, cwd=root, env=env, interactive=False,
+            )
+            self.assertTrue(report["saved"])
+            saved_text = config_path.read_text(encoding="utf-8")
+            self.assertIn('"fields"', saved_text)
+            self.assertIn('"version": 1', saved_text)
+            config_path.unlink()
+            outside = root / "outside.json"
+            outside.write_text("keep\n", encoding="utf-8")
+            config_path.symlink_to(outside)
+            with self.assertRaises(TrackWorkError) as ctx:
+                cli.run(
+                    ["setup", "--project-url", project.url,
+                     "--non-interactive", "--save", "--force"],
+                    client=client, cwd=root, env=env, interactive=False,
+                )
+            self.assertEqual(ctx.exception.kind, "path_not_allowed")
+            self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
+
+    def test_gh_client_lists_personal_and_org_projects(self):
+        orgs = {"data": {"viewer": {"organizations": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"login": "acme"}],
+        }}}}
+        personal = {"data": {"viewer": {"projectsV2": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"id": "P7", "number": 7, "title": "Personal",
+                       "url": "https://github.com/users/owner/projects/7",
+                       "public": False, "closed": False}],
+        }}}}
+        user_null = {"data": {"user": None}}
+        org_projects = {"data": {"organization": {"projectsV2": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"id": "P9", "number": 9, "title": "Org",
+                       "url": "https://github.com/orgs/acme/projects/9",
+                       "public": False, "closed": False}],
+        }}}}
+        with tempfile.TemporaryDirectory() as temp:
+            env, _log = self.fake_gh(temp, [
+                {"returncode": 0, "stdout": json.dumps(orgs)},
+                {"returncode": 0, "stdout": json.dumps(personal)},
+                {"returncode": 0, "stdout": json.dumps(user_null)},
+                {"returncode": 0, "stdout": json.dumps(org_projects)},
+            ])
+            projects = self.with_env(env, lambda: GhClient().list_projects())
+            self.assertEqual([project["id"] for project in projects], ["P7", "P9"])
 
 
 if __name__ == "__main__":

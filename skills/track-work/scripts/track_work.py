@@ -6,12 +6,15 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from dataclasses import replace
 
 from track_work_core import (
-    Config, DEFAULT_ARCHIVE_DAYS, ItemSpec, REPO, TrackWorkError, load_plan_file,
-    normalize_related, parse_ref, resolve_config, safe_text, trusted_roots,
-    validate_discussion,
+    CONFIG_VERSION, Config, FIELD_KEYS, FIELD_TYPES, ItemSpec, PROJECT_URL,
+    REPO, TrackWorkError, load_plan_file, normalize_related, parse_ref,
+    resolve_config, safe_text, trusted_roots, user_config_path,
+    validate_config_data, validate_discussion,
 )
 from track_work_github import GhClient
 from track_work_service import discover_project, maintain, reconcile
@@ -70,12 +73,32 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--project-number", type=int, dest="project_number")
     parser.add_argument("--project-url", dest="project_url")
     parser.add_argument("--tracking-label", dest="tracking_label",
-                        help="Issue tracking label (default: development-hq)")
+                        help="Issue tracking label (default: work-tracked)")
+    parser.add_argument("--status-field", dest="status_field")
+    parser.add_argument("--priority-field", dest="priority_field")
+    parser.add_argument("--next-action-field", dest="next_action_field")
+    parser.add_argument("--waiting-on-field", dest="waiting_on_field")
+    parser.add_argument("--discussion-field", dest="discussion_field")
+    parser.add_argument("--done-status", dest="done_status")
+    parser.add_argument("--backlog-status", dest="backlog_status")
+    parser.add_argument("--status-option", action="append", dest="status_options")
+    parser.add_argument("--priority-option", action="append", dest="priority_options")
+    parser.add_argument("--waiting-on-option", action="append", dest="waiting_on_options")
+    parser.add_argument("--archive-days", type=int, default=None, dest="archive_days")
+    parser.add_argument("--archive", action=argparse.BooleanOptionalAction,
+                        default=None, dest="archive_enabled")
+    parser.add_argument("--non-interactive", action="store_true", dest="non_interactive")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Track GitHub issues in a configured GitHub Project")
     sub = parser.add_subparsers(dest="command", required=True)
+    setup = sub.add_parser(
+        "setup", help="Discover projects and fields and optionally save user configuration"
+    )
+    _add_common(setup)
+    setup.add_argument("--save", action="store_true")
+    setup.add_argument("--force", action="store_true")
     discover = sub.add_parser("discover", help="Discover and inspect the configured project")
     _add_common(discover)
     update = sub.add_parser("update", help="Register issues and update fields/handover metadata")
@@ -88,8 +111,6 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile_cmd.add_argument("--issue-only", action="store_true", dest="issue_only")
     maintain_cmd = sub.add_parser("maintain", help="Maintain project lifecycle and reopened items")
     _add_common(maintain_cmd)
-    maintain_cmd.add_argument("--archive-days", type=int, default=DEFAULT_ARCHIVE_DAYS,
-                              dest="archive_days")
     maintain_cmd.add_argument("--dry-run", action="store_true")
     return parser
 
@@ -126,25 +147,463 @@ def _prepare_specs(args: argparse.Namespace, cwd: Path,
     return None
 
 
+def _ask(prompt_text: str, input_fn: Any) -> str:
+    try:
+        return input_fn(prompt_text)
+    except (EOFError, KeyboardInterrupt):
+        raise TrackWorkError(
+            "interactive_aborted",
+            "Interactive setup was cancelled; no changes were made.",
+            2,
+        ) from None
+
+
+def _prompt_yes_no(prompt_text: str, input_fn: Any, default: bool = False) -> bool:
+    suffix = " [Y/n]: " if default else " [y/N]: "
+    while True:
+        raw = _ask(prompt_text + suffix, input_fn).strip().lower()
+        if not raw:
+            return default
+        if raw in ("y", "yes"):
+            return True
+        if raw in ("n", "no"):
+            return False
+        print("Please answer yes or no.", file=sys.stderr)
+
+
+def _prompt_choice(prompt_text: str, options: List[str], input_fn: Any) -> str:
+    for index, option in enumerate(options, 1):
+        print(f"{index}. {safe_text(option, 160)}", file=sys.stderr)
+    while True:
+        raw = _ask(f"{prompt_text} [1-{len(options)}]: ", input_fn).strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(options):
+            return options[int(raw) - 1]
+        print("Please enter a valid option number.", file=sys.stderr)
+
+
+def _is_interactive(args: argparse.Namespace, env: Dict[str, str],
+                    interactive: Optional[bool]) -> bool:
+    if interactive is not None:
+        return bool(interactive)
+    if getattr(args, "non_interactive", False):
+        return False
+    raw = env.get("TRACK_WORK_NON_INTERACTIVE", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return False
+    return bool(sys.stdin.isatty())
+
+
+def _load_setup_base(args: argparse.Namespace, cwd: Path,
+                     env: Dict[str, str]) -> Tuple[Config, bool]:
+    try:
+        configured = resolve_config(vars(args), cwd=cwd, env=env, require_project=True)
+        return configured, True
+    except TrackWorkError as exc:
+        if exc.kind != "configuration_missing":
+            raise
+    base = resolve_config(vars(args), cwd=cwd, env=env, require_project=False)
+    return base, False
+
+
+def _discover_projects(client: Any, owner: Optional[str]) -> List[Dict[str, Any]]:
+    lister = getattr(client, "list_projects", None)
+    if lister is None:
+        raise TrackWorkError(
+            "discovery_unavailable", "GitHub client cannot list accessible projects", 2
+        )
+    projects = lister(owner)
+    return [
+        project for project in projects
+        if isinstance(project, dict) and project.get("id") and project.get("number")
+        and project.get("title") and project.get("url")
+    ]
+
+
+def _missing_config_error(client: Any, owner: Optional[str]) -> TrackWorkError:
+    listing = ""
+    try:
+        projects = _discover_projects(client, owner)
+    except TrackWorkError:
+        projects = []
+    if projects:
+        listing = " Available projects: " + "; ".join(
+            f"{safe_text(str(project['title']), 100)} "
+            f"(#{project['number']}, {safe_text(str(project['url']), 180)})"
+            for project in projects
+        ) + "."
+    return TrackWorkError(
+        "configuration_missing",
+        "No GitHub Project configuration found." + listing +
+        " Run the track-work setup command interactively to discover projects and "
+        "fields, or pass --project-url/--project-number/--owner/--project, "
+        "environment variables, repository .github/track-work.json, or a user "
+        "configuration file. Non-interactive runs require an explicit selector; "
+        "no project was selected, created or changed.",
+        2,
+    )
+
+
+def _resolve_setup_fields(project: Any, base_config: Config, interactive: bool,
+                          input_fn: Any) -> Dict[str, str]:
+    fields = dict(base_config.fields)
+    unresolved = [
+        key for key in FIELD_KEYS
+        if not (
+            project.fields.get(fields[key])
+            and project.fields[fields[key]].data_type == FIELD_TYPES[key]
+        )
+    ]
+    used = {fields[key] for key in FIELD_KEYS if key not in unresolved}
+    changed = True
+    while changed:
+        changed = False
+        for key in list(unresolved):
+            expected = FIELD_TYPES[key]
+            same_type = [item for item in unresolved if FIELD_TYPES[item] == expected]
+            if len(same_type) != 1:
+                continue
+            candidates = [
+                item for item in project.fields.values()
+                if item.data_type == expected and item.name not in used
+            ]
+            if len(candidates) == 1:
+                fields[key] = candidates[0].name
+                used.add(fields[key])
+                unresolved.remove(key)
+                changed = True
+    if unresolved and not interactive:
+        available = ", ".join(
+            f"{item.name} ({item.data_type})"
+            for item in sorted(project.fields.values(), key=lambda item: item.name)
+        )
+        raise TrackWorkError(
+            "field_mapping_required",
+            f"Project '{safe_text(str(project.title), 100)}' does not match configured "
+            f"field mappings for: {', '.join(unresolved)}. Available fields: "
+            f"{available or 'none'}. Configure fields via --status-field/"
+            "--priority-field/--next-action-field/--waiting-on-field/--discussion-field "
+            "or version 1 config; no fields were created or changed.",
+            2,
+        )
+    for key in list(unresolved):
+        expected = FIELD_TYPES[key]
+        candidates = [
+            item for item in project.fields.values()
+            if item.data_type == expected and item.name not in used
+        ]
+        if not candidates:
+            raise TrackWorkError(
+                "field_missing",
+                f"Project '{safe_text(str(project.title), 100)}' has no available "
+                f"{expected} field for required mapping '{key}'. Setup never creates "
+                "or changes project fields.",
+                2,
+            )
+        if len(candidates) == 1:
+            selected = candidates[0].name
+        else:
+            selected = _prompt_choice(
+                f"Select {expected} field for '{key}'",
+                [item.name for item in candidates],
+                input_fn,
+            )
+        fields[key] = selected
+        used.add(selected)
+        unresolved.remove(key)
+    if len(set(fields.values())) != len(fields):
+        raise TrackWorkError("config_invalid", "Field mappings must be unique", 2)
+    return fields
+
+
+def _resolve_setup_lifecycle(project: Any, fields: Dict[str, str],
+                             base_config: Config, interactive: bool,
+                             input_fn: Any) -> Tuple[str, str]:
+    status_field = project.fields[fields["status"]]
+    options = [option.name for option in status_field.options]
+    if not options:
+        raise TrackWorkError(
+            "field_invalid",
+            f"Status field '{status_field.name}' has no options; setup never "
+            "creates or changes project options.",
+            2,
+        )
+    done = base_config.done_status
+    backlog = base_config.backlog_status
+    if done not in options:
+        if not interactive:
+            raise TrackWorkError(
+                "invalid_option",
+                f"Configured done status '{done}' is not in field "
+                f"'{status_field.name}' options: {', '.join(options)}. Configure "
+                "lifecycle.done_status/backlog_status or run setup interactively.",
+                2,
+            )
+        done = _prompt_choice(
+            f"Select completed status from '{status_field.name}'", options, input_fn
+        )
+    if backlog not in options or backlog == done:
+        if not interactive:
+            raise TrackWorkError(
+                "invalid_option",
+                f"Configured backlog status '{backlog}' is not usable in field "
+                f"'{status_field.name}' options: {', '.join(options)}. Configure "
+                "lifecycle.done_status/backlog_status or run setup interactively.",
+                2,
+            )
+        choices = [option for option in options if option != done]
+        if not choices:
+            raise TrackWorkError(
+                "invalid_option",
+                f"Status field '{status_field.name}' needs at least two options for "
+                "distinct done and backlog statuses.",
+                2,
+            )
+        backlog = _prompt_choice(
+            f"Select restored/backlog status from '{status_field.name}'",
+            choices,
+            input_fn,
+        )
+    return done, backlog
+
+
+def _validate_setup_option_lists(project: Any, fields: Dict[str, str],
+                                 config: Config) -> None:
+    for key, configured, label in (
+        ("status", config.status_options, "status_options"),
+        ("priority", config.priority_options, "priority_options"),
+        ("waiting_on", config.waiting_on_options, "waiting_on_options"),
+    ):
+        if not configured:
+            continue
+        field_obj = project.fields[fields[key]]
+        discovered = {option.name for option in field_obj.options}
+        invalid = [value for value in configured if value not in discovered]
+        if invalid:
+            raise TrackWorkError(
+                "invalid_option",
+                f"Configured {label} contains value(s) not present in project field "
+                f"'{field_obj.name}': {', '.join(invalid)}. Discovered options: "
+                f"{', '.join(sorted(discovered)) or 'none'}. No project fields or "
+                "options were changed.",
+                2,
+            )
+
+
+def _config_from_setup(base_config: Config, project: Any, fields: Dict[str, str],
+                       done_status: str, backlog_status: str) -> Config:
+    match = PROJECT_URL.fullmatch(str(project.url or ""))
+    if not match:
+        raise TrackWorkError(
+            "malformed_response", "Project URL is not a supported GitHub Project URL", 4
+        )
+    owner = match.group(1)
+    sources = list(base_config.sources) + ["setup"]
+    return replace(
+        base_config,
+        owner=owner,
+        selector_type="number",
+        selector=int(project.number),
+        issue_only=False,
+        fields=fields,
+        done_status=done_status,
+        backlog_status=backlog_status,
+        sources=sources,
+        version=CONFIG_VERSION,
+    )
+
+
+def _setup_config_file_payload(config: Config, project: Any) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "version": CONFIG_VERSION,
+        "project_url": str(project.url),
+        "tracking_label": config.tracking_label,
+        "fields": dict(config.fields),
+        "lifecycle": {
+            "done_status": config.done_status,
+            "backlog_status": config.backlog_status,
+        },
+        "archive": {
+            "enabled": config.archive_enabled,
+            "days": config.archive_days,
+        },
+    }
+    if config.status_options:
+        payload["status_options"] = list(config.status_options)
+    if config.priority_options:
+        payload["priority_options"] = list(config.priority_options)
+    if config.waiting_on_options:
+        payload["waiting_on_options"] = list(config.waiting_on_options)
+    return validate_config_data(payload, "setup")
+
+
+def _save_user_config(path: Path, payload: Dict[str, Any], cwd: Path,
+                      env: Dict[str, str], force: bool, interactive: bool,
+                      input_fn: Any) -> bool:
+    if path.is_symlink():
+        raise TrackWorkError("path_not_allowed", "Symlink config paths are not allowed", 2)
+    if path.exists() and not force:
+        if not interactive:
+            raise TrackWorkError(
+                "config_exists",
+                f"User config already exists at {path}; pass --force to replace it.",
+                2,
+            )
+        if not _prompt_yes_no(f"Overwrite existing config at {path}?", input_fn):
+            return False
+    parent = path.parent
+    if parent.is_symlink():
+        raise TrackWorkError("path_not_allowed", "Symlink config paths are not allowed", 2)
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    resolved_parent = parent.resolve()
+    roots = [root.resolve() for root in trusted_roots(cwd, env)]
+    if not any(resolved_parent == root or root in resolved_parent.parents for root in roots):
+        raise TrackWorkError(
+            "path_not_allowed", "Config path must be inside trusted roots", 2
+        )
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    temp_path = parent / f".{path.name}.tmp-{os.getpid()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(temp_path, flags, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.replace(temp_path, path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+    return True
+
+
+def _setup_flow(args: argparse.Namespace, client: Any, cwd: Path,
+                env: Dict[str, str], base_config: Config, selector_present: bool,
+                interactive: bool, input_fn: Any, save_requested: bool,
+                force: bool) -> Tuple[Config, Dict[str, Any]]:
+    available_projects: List[Dict[str, Any]] = []
+    if selector_present:
+        project = _open_project(client, base_config)
+    else:
+        projects = _discover_projects(client, getattr(args, "owner", None))
+        if not projects:
+            raise TrackWorkError(
+                "project_not_found",
+                "No accessible GitHub Projects were found for the authenticated user. "
+                "Setup never creates projects or expands permissions.",
+                2,
+            )
+        available_projects = [{
+            "id": project.get("id"), "number": project.get("number"),
+            "title": project.get("title"), "url": project.get("url"),
+        } for project in projects]
+        if len(projects) == 1:
+            selected = projects[0]
+        elif interactive:
+            labels = [
+                f"{safe_text(str(item.get('title')), 120)} "
+                f"(#{item.get('number')}) {safe_text(str(item.get('url')), 180)}"
+                for item in projects
+            ]
+            choice = _prompt_choice("Select GitHub Project", labels, input_fn)
+            selected = projects[labels.index(choice)]
+        else:
+            listing = "; ".join(
+                f"{safe_text(str(item.get('title')), 100)} "
+                f"(#{item.get('number')}, {safe_text(str(item.get('url')), 180)})"
+                for item in projects
+            )
+            raise TrackWorkError(
+                "configuration_missing",
+                f"Missing project selector. Available projects: {listing}. Pass "
+                "--project-url/--project-number/--owner/--project or run setup "
+                "interactively to select and map fields. No project was selected and "
+                "no changes were made.",
+                2,
+            )
+        project_id = selected.get("id")
+        if not project_id:
+            raise TrackWorkError("malformed_response", "Project summary lacks an ID", 4)
+        project = client.get_project(str(project_id))
+    fields = _resolve_setup_fields(project, base_config, interactive, input_fn)
+    done_status, backlog_status = _resolve_setup_lifecycle(
+        project, fields, base_config, interactive, input_fn
+    )
+    _validate_setup_option_lists(project, fields, base_config)
+    config = _config_from_setup(
+        base_config, project, fields, done_status, backlog_status
+    )
+    payload = _setup_config_file_payload(config, project)
+    config_path = user_config_path(env)
+    saved = False
+    if save_requested:
+        saved = _save_user_config(
+            config_path, payload, cwd, env, force, interactive, input_fn
+        )
+    elif interactive:
+        if _prompt_yes_no(
+            f"Save this configuration globally to {config_path}?", input_fn, default=False
+        ):
+            saved = _save_user_config(
+                config_path, payload, cwd, env, force, interactive, input_fn
+            )
+    report = discover_project(project, config)
+    report["command"] = "setup"
+    report["interactive"] = interactive
+    report["available_projects"] = available_projects
+    report["saved"] = saved
+    report["config_path"] = str(config_path)
+    if not saved:
+        report["save_hint"] = (
+            f"Re-run setup with --save to write the version {CONFIG_VERSION} "
+            f"configuration to {config_path}."
+        )
+    return config, report
+
+
 def run(
     argv: Optional[List[str]] = None,
     client: Any = None,
     cwd: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
     now: Optional[datetime] = None,
+    interactive: Optional[bool] = None,
+    input_fn: Any = None,
 ) -> Dict[str, Any]:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "maintain" and args.archive_days < 0:
-        raise TrackWorkError("validation_error", "archive-days must be non-negative", 2)
     active_env = dict(os.environ if env is None else env)
     active_cwd = Path.cwd() if cwd is None else Path(cwd)
-    issue_only = bool(getattr(args, "issue_only", False))
-    config = resolve_config(
-        vars(args), cwd=active_cwd, env=active_env, require_project=not issue_only,
-    )
-    specs = _prepare_specs(args, active_cwd, active_env)
     active_client = client or GhClient()
+    prompt_fn = input_fn or input
+    interactive_mode = _is_interactive(args, active_env, interactive)
+    if args.command == "setup":
+        base_config, selector_present = _load_setup_base(args, active_cwd, active_env)
+        _config, report = _setup_flow(
+            args, active_client, active_cwd, active_env, base_config,
+            selector_present, interactive_mode, prompt_fn,
+            bool(getattr(args, "save", False)), bool(getattr(args, "force", False)),
+        )
+        return report
+    issue_only = bool(getattr(args, "issue_only", False))
+    try:
+        config = resolve_config(
+            vars(args), cwd=active_cwd, env=active_env,
+            require_project=not issue_only,
+        )
+    except TrackWorkError as exc:
+        if exc.kind != "configuration_missing" or issue_only:
+            raise
+        if not interactive_mode:
+            raise _missing_config_error(active_client, getattr(args, "owner", None)) from None
+        base_config = resolve_config(
+            vars(args), cwd=active_cwd, env=active_env, require_project=False
+        )
+        config, _setup_report = _setup_flow(
+            args, active_client, active_cwd, active_env, base_config, False,
+            True, prompt_fn, bool(getattr(args, "save", False)),
+            bool(getattr(args, "force", False)),
+        )
+    specs = _prepare_specs(args, active_cwd, active_env)
     project = None if issue_only else _open_project(active_client, config)
     if args.command == "discover":
         return discover_project(project, config)
@@ -152,8 +611,9 @@ def run(
         return reconcile(active_client, config, specs or [], project,
                          args.dry_run, now=now)
     if args.command == "maintain":
-        return maintain(active_client, project, args.dry_run,
-                        args.archive_days, now=now)
+        return maintain(
+            active_client, project, args.dry_run, now=now, config=config
+        )
     raise TrackWorkError("validation_error", "Unknown command", 2)
 
 

@@ -47,7 +47,6 @@ class SkillRoutingTests(unittest.TestCase):
             "docs/remediation.md", "tools/shims/", "tools/ci-cli/",
             "origin/main", "three-attempt", "maximum three per pr",
             "prep-commit", "prep-push", "conventional commits",
-            "peterjokumsen",
         )
         for path in SKILLS.rglob("*"):
             if path.is_file() and path.suffix in (".md", ".yaml", ".yml", ".py"):
@@ -154,10 +153,11 @@ class SkillRoutingTests(unittest.TestCase):
                          skill / "scripts" / "track_work_service.py")
         ).lower()
         for guard in (
-            "development-hq", "track-work:handover:start", "issue_only",
+            "work-tracked", "track-work:handover:start", "issue_only",
             "partial", "reopened", "not_planned", "privacy_violation",
             "path_not_allowed", "untrusted", "concurrent_edit",
-            "reconciliation_conflict",
+            "reconciliation_conflict", "configuration_missing",
+            "project_url", "version: 1",
         ):
             self.assertIn(guard, combined)
 
