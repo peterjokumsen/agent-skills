@@ -157,7 +157,7 @@ class SkillRoutingTests(unittest.TestCase):
             "development-hq", "track-work:handover:start", "issue_only",
             "partial", "reopened", "not_planned", "privacy_violation",
             "path_not_allowed", "untrusted", "concurrent_edit",
-            "reconciliation_conflict", "updatedat",
+            "reconciliation_conflict",
         ):
             self.assertIn(guard, combined)
 

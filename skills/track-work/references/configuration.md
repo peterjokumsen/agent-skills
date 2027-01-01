@@ -100,22 +100,24 @@ State rules:
 When a plan omits a shared field (`Status`, `Next action`, `Waiting on`),
 reconciliation resolves the project field and issue handover deterministically:
 
-1. An explicit plan value wins for both stores.
-2. If only one store has a value, that value is promoted to the other; nothing
-   is cleared.
-3. If both stores differ, the newer timestamp wins: project field/item
-   update time versus handover `Last meaningful update`. This promotes newer
-   issue-only handover metadata to a stale project field and preserves newer
-   intentional project edits by updating the handover.
-4. If values differ with equal or unknown timestamps, fail closed before writes
-   with `reconciliation_conflict`; supply an explicit value to resolve.
+1. An explicit validated plan value wins for both stores.
+2. Matching project and handover values require no write.
+3. If only one store has a value, that value is promoted to the other where
+   ownership is unambiguous; nothing is cleared.
+4. If both stores contain different values, fail closed before writes with
+   `reconciliation_conflict`. Aggregate handover `Last meaningful update` or
+   project-item timestamps are not authoritative field-level evidence. The
+   error reports the conflicting values and explicit resolution options (CLI
+   `--status`/`--waiting-on`/`--next-action` or corresponding reconcile plan
+   keys); rerun with explicit value(s) to update both stores, or make the
+   records agree first.
 
 `Priority` and `Discussion` remain project-only and are preserved when
 unspecified. `Related issues and PRs` and `Outstanding findings or blockers`
 remain issue-only. Dry-run and unchanged reconciliation perform no writes.
 After a partial project or issue failure, re-running the same command or an
-explicit plan recovers the remaining side in either direction without
-duplicates.
+explicit plan recovers the missing side without duplicates or conflict when
+the remaining values are unambiguous.
 
 ## Output and exit codes
 

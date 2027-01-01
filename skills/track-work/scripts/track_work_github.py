@@ -17,13 +17,13 @@ fields(first:100){nodes{__typename
 PROJECT_ITEMS_QUERY = """
 items(first:100,after:$after,archivedStates:[ARCHIVED,NOT_ARCHIVED]){
   pageInfo{hasNextPage endCursor}
-  nodes{id type isArchived updatedAt content{__typename
+  nodes{id type isArchived content{__typename
     ... on Issue{id number title url state stateReason closed closedAt
       repository{nameWithOwner}}}
     fieldValues(first:50){nodes{__typename
-      ... on ProjectV2ItemFieldSingleSelectValue{name optionId updatedAt
+      ... on ProjectV2ItemFieldSingleSelectValue{name optionId
         field{... on ProjectV2FieldCommon{id name}}}
-      ... on ProjectV2ItemFieldTextValue{text updatedAt
+      ... on ProjectV2ItemFieldTextValue{text
         field{... on ProjectV2FieldCommon{id name}}}}}}}
 """
 PROJECT_QUERY = (
@@ -257,9 +257,8 @@ class GhClient:
         ]
 
     @staticmethod
-    def _parse_item_values(raw: Any) -> tuple:
+    def _parse_item_values(raw: Any) -> Dict[str, Optional[str]]:
         values: Dict[str, Optional[str]] = {}
-        updated: Dict[str, Optional[str]] = {}
         nodes = raw.get("nodes") if isinstance(raw, dict) else None
         for node in nodes or []:
             if not isinstance(node, dict):
@@ -273,10 +272,7 @@ class GhClient:
                 values[str(name)] = node.get("name")
             elif typename == "ProjectV2ItemFieldTextValue":
                 values[str(name)] = node.get("text")
-            else:
-                continue
-            updated[str(name)] = node.get("updatedAt")
-        return values, updated
+        return values
 
     @classmethod
     def _parse_item(cls, raw: Any) -> Optional[ProjectItem]:
@@ -284,14 +280,12 @@ class GhClient:
             return None
         content = raw.get("content") if isinstance(raw.get("content"), dict) else {}
         content_type = str(content.get("__typename") or raw.get("type") or "")
-        values, field_updated_at = cls._parse_item_values(raw.get("fieldValues"))
-        updated_at = raw.get("updatedAt")
+        values = cls._parse_item_values(raw.get("fieldValues"))
         if content_type != "Issue" or not content.get("id"):
             return ProjectItem(
                 id=str(raw.get("id")), content_type=content_type, content_id=None,
                 issue_url=None, repo=None, state=None, state_reason=None,
                 closed_at=None, archived=bool(raw.get("isArchived")), values=values,
-                updated_at=updated_at, field_updated_at=field_updated_at,
             )
         repo = (content.get("repository") or {}).get("nameWithOwner")
         return ProjectItem(
@@ -299,7 +293,6 @@ class GhClient:
             issue_url=content.get("url"), repo=repo, state=content.get("state"),
             state_reason=content.get("stateReason"), closed_at=content.get("closedAt"),
             archived=bool(raw.get("isArchived")), values=values,
-            updated_at=updated_at, field_updated_at=field_updated_at,
         )
 
     def resolve_issues(self, refs: List[IssueRef]) -> Dict[str, IssueInfo]:

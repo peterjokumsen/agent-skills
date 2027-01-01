@@ -103,38 +103,52 @@ def _handover_value(existing: Optional[Handover], key: str) -> Optional[str]:
     return values.get(key)
 
 
-def _project_field_timestamp(item: Optional[ProjectItem], field_name: str) -> Optional[str]:
-    if item is None:
-        return None
-    return item.field_updated_at.get(field_name) or item.updated_at
+CLI_FLAGS = {
+    "status": "--status",
+    "waiting_on": "--waiting-on",
+    "next_action": "--next-action",
+}
 
 
 def _authoritative_value(
-    field_name: str, explicit: Optional[str], project_value_raw: Optional[str],
-    handover_value_raw: Optional[str], project_timestamp: Optional[str],
-    handover_timestamp: Optional[str], context: str,
-) -> Tuple[Optional[str], str]:
+    key: str, field_name: str, explicit: Optional[str],
+    project_value_raw: Optional[str], handover_value_raw: Optional[str],
+) -> Tuple[Optional[str], str, Optional[Dict[str, str]]]:
     if explicit is not None:
-        return one_line(explicit), "plan"
+        return one_line(explicit), "plan", None
     project_val = _clean_value(project_value_raw)
     handover_val = _clean_value(handover_value_raw)
     if project_val == handover_val:
-        return project_val, "both" if project_val is not None else "missing"
+        return project_val, ("both" if project_val is not None else "missing"), None
     if project_val is None:
-        return handover_val, "handover"
+        return handover_val, "handover", None
     if handover_val is None:
-        return project_val, "project"
-    project_time = _parse_time(project_timestamp)
-    handover_time = _parse_time(handover_timestamp)
-    if project_time is not None and handover_time is not None:
-        if handover_time > project_time:
-            return handover_val, "handover"
-        if project_time > handover_time:
-            return project_val, "project"
-    raise TrackWorkError(
+        return project_val, "project", None
+    return None, "conflict", {
+        "key": key, "field": field_name,
+        "project": project_val, "handover": handover_val,
+    }
+
+
+def _conflict_error(context: str, conflicts: List[Dict[str, str]]) -> TrackWorkError:
+    details = []
+    resolutions = []
+    for conflict in conflicts:
+        details.append(
+            f"{conflict['field']} (project={safe_text(str(conflict['project']), 120)!r}, "
+            f"handover={safe_text(str(conflict['handover']), 120)!r})"
+        )
+        key = conflict["key"]
+        flag = CLI_FLAGS.get(key, f"--{key.replace('_', '-')}")
+        resolutions.append(
+            f"{key} (CLI {flag} or reconcile plan key {key})"
+        )
+    return TrackWorkError(
         "reconciliation_conflict",
-        f"Conflicting {field_name} values between project and issue handover for "
-        f"{context}; specify an explicit value or repair the newer record",
+        f"Conflicting project and issue handover values for {context}: "
+        f"{'; '.join(details)}. No writes were made. Resolve by supplying explicit "
+        f"value(s) for {', '.join(resolutions)} to update both stores, or make both "
+        "records agree, then rerun.",
         2,
     )
 
@@ -146,6 +160,7 @@ def _resolve_shared_fields(
 ) -> Tuple[Dict[str, Optional[str]], Dict[str, str]]:
     resolved: Dict[str, Optional[str]] = {}
     sources: Dict[str, str] = {}
+    conflicts: List[Dict[str, str]] = []
     overrides = overrides or {}
     for key in SHARED_KEYS:
         if key in overrides:
@@ -156,14 +171,16 @@ def _resolve_shared_fields(
         explicit = spec.fields.get(key) if spec is not None else None
         item_value = item.values.get(field_name) if item is not None else None
         handover_value = _handover_value(existing, key)
-        value, source = _authoritative_value(
-            field_name, explicit, item_value, handover_value,
-            _project_field_timestamp(item, field_name),
-            existing.last_update if existing is not None else None,
-            context,
+        value, source, conflict = _authoritative_value(
+            key, field_name, explicit, item_value, handover_value
         )
+        if conflict is not None:
+            conflicts.append(conflict)
+            continue
         resolved[key] = value
         sources[key] = source
+    if conflicts:
+        raise _conflict_error(context, conflicts)
     return resolved, sources
 
 
@@ -1073,8 +1090,7 @@ def _maintain_open_item(client: Any, project: Project, item: ProjectItem,
 
 
 def _not_planned_target_status(
-    project_status: Optional[str], existing: Optional[Handover],
-    item: ProjectItem, context: str,
+    project_status: Optional[str], existing: Optional[Handover], context: str,
 ) -> Optional[str]:
     pv = _clean_value(project_status)
     hv = _clean_value(_handover_value(existing, "status"))
@@ -1090,13 +1106,12 @@ def _not_planned_target_status(
         return hv
     if hv is None:
         return pv
-    value, _source = _authoritative_value(
-        "Status", None, pv, hv,
-        _project_field_timestamp(item, "Status"),
-        existing.last_update if existing is not None else None,
-        context,
+    _value, _source, conflict = _authoritative_value(
+        "status", "Status", None, pv, hv
     )
-    return value
+    if conflict is not None:
+        raise _conflict_error(context, [conflict])
+    return _value
 
 
 def _maintain_not_planned_item(
@@ -1105,7 +1120,7 @@ def _maintain_not_planned_item(
 ) -> List[Dict[str, Any]]:
     existing = parse_handover(issue.body)
     project_status = _clean_value(item.values.get("Status"))
-    target = _not_planned_target_status(project_status, existing, item, issue.ref)
+    target = _not_planned_target_status(project_status, existing, issue.ref)
     shared, _sources = _resolve_shared_fields(
         None, existing, item, issue.ref, overrides={"status": target}
     )

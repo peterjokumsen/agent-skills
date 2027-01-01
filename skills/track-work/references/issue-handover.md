@@ -90,16 +90,18 @@ updates project fields.
 Project fields and the matching issue handover fields (`Status`, `Next action`,
 `Waiting on`) are reconciled field-by-field:
 
-- Explicit plan values are authoritative for both stores.
-- A value present on only one side fills the missing side without clearing any
-  unrelated value.
-- When both sides differ, compare the project field/item update timestamp with
-  the handover `Last meaningful update`; the newer side wins. This promotes
-  newer issue-only handover metadata to the project and preserves newer
-  intentional project edits by updating the handover.
-- Equal or unknown timestamps with differing values fail closed with
-  `reconciliation_conflict` before any mutation for the item; supply an
-  explicit value to resolve it.
+- Explicit validated plan values are authoritative for both stores.
+- Matching values need no write. A value present on only one side populates the
+  missing side without clearing any unrelated value.
+- Aggregate handover `Last meaningful update` or project-item timestamps are not
+  proof of an individual field's freshness and are never used to resolve
+  differing values. Updating an unrelated handover field cannot make other
+  stale fields override the project or vice versa.
+- When both sides contain different values, fail closed with
+  `reconciliation_conflict` before any mutation for the item. Diagnostics
+  include the field, both values and explicit resolution options (`--status`,
+  `--waiting-on`, `--next-action` or reconcile plan keys) so supplying an
+  explicit value updates both stores, or making the records agree resolves it.
 - `Priority` and `Discussion` are project-only; `Related issues and PRs` and
   `Outstanding findings or blockers` are issue-only. Unspecified values are
   preserved.

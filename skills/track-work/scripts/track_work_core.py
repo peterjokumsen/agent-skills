@@ -148,8 +148,6 @@ class ProjectItem:
     closed_at: Optional[str]
     archived: bool
     values: Dict[str, Optional[str]] = field(default_factory=dict)
-    updated_at: Optional[str] = None
-    field_updated_at: Dict[str, Optional[str]] = field(default_factory=dict)
 
 
 @dataclass

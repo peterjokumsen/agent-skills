@@ -99,14 +99,15 @@ are matched by issue content and reconciled in place, so re-running is safe.
 Unspecified project fields and human issue content are preserved. Closed
 completed issues require Done; closed not-planned and open issues reject Done.
 
-Reconciliation is field-level and deterministic. Explicit plan values win.
-Otherwise project and handover values are compared: a missing side is filled
-without clearing the other, and when both differ the newer timestamp (project
-field/item update time versus handover Last meaningful update) wins so stale
-project fields cannot overwrite newer issue-only metadata and stale handovers
-cannot discard newer human project edits. Conflicting values with equal or
-unknown timestamps fail closed before writes; supply the explicit value.
-Unchanged reconciliation performs no writes.
+Reconciliation is field-level and deterministic. Explicit validated plan values
+win. Matching values require no write, and a missing project or handover value
+is populated from the only available side where ownership is unambiguous.
+Aggregate handover or project-item timestamps are never treated as proof of an
+individual field's freshness. When both sides contain different values, the
+run fails closed before writes with `reconciliation_conflict`, reports the
+conflicting project/handover values and resolution options (explicit CLI flags
+or reconcile plan keys), and requires an explicit value or agreeing records
+before retrying. Unchanged reconciliation performs no writes.
 
 ## Issue-only updates and partial failures
 
