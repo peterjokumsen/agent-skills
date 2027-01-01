@@ -1,0 +1,14 @@
+interface:
+  display_name: Track Work
+  short_description: Register and reconcile issue work in a GitHub Project
+  default_prompt: Use $track-work to register the linked issue work and keep its
+    project status, next action and blockers current.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
