@@ -675,7 +675,7 @@ def maintain(client: Any, config: Config, project: Project, dry_run: bool,
         if item.content_type != "ISSUE" or not item.issue_url:
             continue
         try:
-            item_results = _maintain_item(client, config, project, item, dry_run, cutoff, moment)
+            item_results = _maintain_item(client, project, item, dry_run, cutoff, moment)
         except TrackWorkError as exc:
             item_results = [{
                 "issue": item.issue_url, "item_id": item.id,
@@ -706,7 +706,7 @@ def _maintain_summary(results: List[Dict[str, Any]]) -> Dict[str, int]:
     return summary
 
 
-def _maintain_item(client: Any, config: Config, project: Project, item: ProjectItem,
+def _maintain_item(client: Any, project: Project, item: ProjectItem,
                    dry_run: bool, cutoff: datetime,
                    now: datetime) -> Optional[List[Dict[str, Any]]]:
     state = (item.state or "").upper()
