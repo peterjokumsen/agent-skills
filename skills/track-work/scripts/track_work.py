@@ -152,7 +152,7 @@ def run(
         return reconcile(active_client, config, specs or [], project,
                          args.dry_run, now=now)
     if args.command == "maintain":
-        return maintain(active_client, config, project, args.dry_run,
+        return maintain(active_client, project, args.dry_run,
                         args.archive_days, now=now)
     raise TrackWorkError("validation_error", "Unknown command", 2)
 

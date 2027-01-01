@@ -654,7 +654,7 @@ def _parse_closed_at(value: Optional[str]) -> Optional[datetime]:
     return parsed
 
 
-def maintain(client: Any, config: Config, project: Project, dry_run: bool,
+def maintain(client: Any, project: Project, dry_run: bool,
              archive_days: int, now: Optional[datetime] = None) -> Dict[str, Any]:
     if archive_days < 0:
         raise TrackWorkError("validation_error", "archive-days must be non-negative", 2)

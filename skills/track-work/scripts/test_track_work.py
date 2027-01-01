@@ -707,8 +707,7 @@ class MaintainTests(unittest.TestCase):
         return issue
 
     def run_maintain(self, dry_run=False, archive_days=14):
-        return maintain(self.client, self.config,
-                        self.client.get_project(self.project.id),
+        return maintain(self.client, self.client.get_project(self.project.id),
                         dry_run, archive_days, now=NOW)
 
     def test_completed_items_mark_done_and_archive_only_after_window(self):
@@ -767,7 +766,7 @@ class MaintainTests(unittest.TestCase):
         second = self.run_maintain(archive_days=30)
         self.assertEqual(second["summary"]["archived"], 0)
         with self.assertRaises(TrackWorkError):
-            maintain(self.client, self.config, self.project, True, -1, now=NOW)
+            maintain(self.client, self.project, True, -1, now=NOW)
 
 
 class CliAndGithubTests(unittest.TestCase):
