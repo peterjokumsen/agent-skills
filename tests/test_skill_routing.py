@@ -138,7 +138,9 @@ class SkillRoutingTests(unittest.TestCase):
             "SKILL.md", "references/configuration.md", "references/automation.md",
             "references/issue-handover.md", "scripts/track_work.py",
             "scripts/track_work_core.py", "scripts/track_work_github.py",
-            "scripts/track_work_service.py", "scripts/test_track_work.py",
+            "scripts/track_work_service.py",
+            "scripts/track_work_coordination.py",
+            "scripts/test_track_work.py", "scripts/test_coordination.py",
             "agents/openai.yaml", "assets/icon.svg",
         ):
             self.assertTrue((skill / relative).is_file(), relative)
@@ -150,7 +152,8 @@ class SkillRoutingTests(unittest.TestCase):
             for path in (skill / "SKILL.md", skill / "references" / "issue-handover.md",
                          skill / "scripts" / "track_work_core.py",
                          skill / "scripts" / "track_work_github.py",
-                         skill / "scripts" / "track_work_service.py")
+                         skill / "scripts" / "track_work_service.py",
+                         skill / "scripts" / "track_work_coordination.py")
         ).lower()
         for guard in (
             "work-tracked", "track-work:handover:start", "issue_only",
