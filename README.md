@@ -11,7 +11,6 @@ Reusable, repository-aware AI agent skills following the [Agent Skills format](h
 | [create-pr](skills/create-pr/SKILL.md) | Prepare, validate and publish a single repository-native PR; delegate dependent stacks. |
 | [monitor-pr](skills/monitor-pr/SKILL.md) | Observe PR checks, identify failures and report evidence using repository-native tooling or a bounded GitHub CLI fallback. |
 | [stack-pr](skills/stack-pr/SKILL.md) | Plan, publish and monitor a dependent stack of PRs using approved tooling such as `gh stack`. |
-| [sonar-scan](skills/sonar-scan/SKILL.md) | Discover a repository-local Sonar preflight runner, validate its versioned advisory result and optionally remediate scoped findings with bounded attempts. |
 | [track-work](skills/track-work/SKILL.md) | Discover a configured GitHub Project and reconcile issue work, statuses, blockers and maintenance across repositories. |
 
 ## Global engineering instructions
@@ -30,18 +29,27 @@ Use the [Skills CLI](https://github.com/vercel-labs/skills) (requires Node.js 22
 npx skills add peterjokumsen/agent-skills -g -a codex
 ```
 
-Select the relevant skills for PR workflows and optional local Sonar preflight. The `-g` flag installs for your user across projects. For other coding agents, omit `-a codex` and select your agents interactively.
+Select the relevant skills for PR workflows and work tracking. The `-g` flag installs for your user across projects. For other coding agents, omit `-a codex` and select your agents interactively.
 
 ### Manage installed skills
 
 ```sh
 npx skills list -g
 npx skills check -g
-npx skills update -g create-pr monitor-pr stack-pr sonar-scan track-work
-npx skills remove -g -a codex create-pr monitor-pr stack-pr sonar-scan track-work
+npx skills update -g create-pr monitor-pr stack-pr track-work
+npx skills remove -g -a codex create-pr monitor-pr stack-pr track-work
 ```
 
 The last command removes these skills from Codex; omit the agent option to select other agents. Review update and removal prompts before confirming.
+
+Earlier releases included the retired `sonar-scan` skill and `/sonar` command. Existing installations should remove the old skill and update the remaining skills (adjust or omit `-a codex` for other agents):
+
+```sh
+npx skills remove -g -a codex sonar-scan
+npx skills update -g create-pr monitor-pr stack-pr track-work
+```
+
+For manual skill installations, delete the installed `sonar-scan` directory and update the remaining skill directories. For OpenCode commands, rerun the installer to update surviving commands, then remove only the obsolete `sonar.md` file from each commands directory you previously installed to (for example `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/commands/sonar.md` or `<repo>/.opencode/commands/sonar.md`).
 
 ### Install a specific version
 
@@ -61,7 +69,7 @@ Clone the repository (optionally check out a reviewed tag or commit) and copy th
 git clone https://github.com/peterjokumsen/agent-skills.git
 cd agent-skills
 mkdir -p "$HOME/.agents/skills"
-cp -a skills/create-pr skills/monitor-pr skills/stack-pr skills/sonar-scan skills/track-work "$HOME/.agents/skills/"
+cp -a skills/create-pr skills/monitor-pr skills/stack-pr skills/track-work "$HOME/.agents/skills/"
 ```
 
 If either destination already exists, inspect it before copying to avoid overwriting a local skill. Do not install the same skill from multiple locations. See your agent's installation documentation for other clients.
@@ -84,7 +92,6 @@ Optional [OpenCode custom commands](https://opencode.ai/docs/commands/) provide 
 | [/monitor](commands/opencode/monitor.md) | Observe PR or stack checks without remediation. |
 | [/implement](commands/opencode/implement.md) | Implement scoped work and publish PRs without merging. |
 | [/cleanup](commands/opencode/cleanup.md) | Preview and confirm separate safe plans for unused worktrees and merged/integrated local branches. |
-| [/sonar](commands/opencode/sonar.md) | Run local Sonar preflight advisory validation through a pinned wrapper and canonical v1 contract; `--fix` enables bounded scoped remediation. |
 
 ### Install commands
 
@@ -127,20 +134,7 @@ Run `/workflow` before implementing changes, or `/workflow apps/example` to focu
 
 Run `/cleanup` to preview unused linked worktrees, mergeable local branches and stale Git metadata/remote-tracking refs as separate plans with clear eligibility/exclusion reasons. The deterministic `cleanup_plan.py` helper verifies repository/remote identity, exact remote refs and commit SHAs, GitHub PR status and stack/session dependencies with fresh timestamped evidence. Clean, unused linked worktrees can be removed when their commits are fully pushed or verified merged/integrated, including squash/rebase PR merges; missing unrelated PR/stack evidence does not block independently verified published worktrees, and open PRs/active stacks retain their branches without retaining unused worktrees. Worktrees are classified as `safe_to_remove`, `requires_review` or `in_use`: local files and staged index blobs are inventoried read-only (without following symlinks or disclosing contents) and compared by content, type and executable mode with the main worktree. Verified identical files and recognized disposable generated artifacts (for example regular Python bytecode caches, or exact optional `generated_artifacts` paths for untracked/ignored files only in the fresh evidence file) may be removed in normal confirmed cleanup, while unique, modified, staged-different, deleted or unknown files require review with per-file copy, merge or backup preservation suggestions and a separate candidate-specific `--confirm-discard` approval. Symlink fingerprints bind a digest of the non-followed target so target changes invalidate approvals. Hidden assume-unchanged/skip-worktree/sparse-index states, unpublished commits, current/main/protected/locked/detached/in-progress/submodule worktrees, active sessions and unverified candidates are retained with reasons and are never discardable. Local branch deletion still uses only non-forced Git deletion, and pushed/closed-only branches are never treated as merged. Explicit `--only-worktree` or `--only-branch` selection is isolated to that mutation type. Confirm the exact plan and unused worktrees before cleanup; evidence freshness is enforced, candidate/file fingerprints and local classifications are revalidated immediately before each mutation, changed candidates and stale approvals are skipped, and explicit `--confirm-force` (bound to the exact worktree and reviewed files) or `--confirm-discard` approval drives one scoped `git worktree remove --force` directly from freshly collected session/policy evidence without first requiring a failed normal removal. Paths and Git arguments are validated, plan output files are never overwritten, and no remote branches are deleted.
 
-Run `/sonar` for a read-only local Sonar preflight when the active repository provides a documented wrapper around the pinned shared `sonar-local` binary and its canonical v1 result contract. Results are advisory and never replace exact-head CI or Sonar checks. `/sonar --fix` explicitly allows bounded remediation of scoped findings; cloud upload requires explicit user authorization, a clean committed candidate, a safe isolated target and a developer-supplied environment token. Unsupported repositories or missing/unpinned/incompatible wrappers report fallback guidance such as IDE Connected Mode or manual verification rather than claiming a pass.
-
 The templates select the built-in plan/build agents and avoid automatic shell expansion of diffs or arbitrary user input. Prompt restrictions are not a permission sandbox: configure OpenCode tool permissions separately. The offline suite validates the templates and skill references; it does not run an LLM or live deployment.
-
-## Local Sonar preflight (optional)
-
-The `sonar-scan` skill and `/sonar` command orchestrate an optional repository-owned local Sonar preflight through a documented wrapper around the pinned shared `sonar-local` binary. They do not bundle a scanner, require a specific provider or paid subscription, hardcode project, organization, host, credential, language or stack details, or implement a duplicate scanner, Sonar API client or tool installation engine. Discover the repository's documented wrapper, pinned exact binary version check and canonical `sonar-local-result` v1 contract before use; an unsupported repository or absent/unpinned/incompatible wrapper is reported with fallback guidance rather than inventing a scan. See [shared binary pinning and discovery](skills/sonar-scan/references/shared-binary.md).
-
-- Verify the exact pinned binary version (`sonar-local --version` matches the pinned release), checksum/install evidence and matching canonical v1 result schema from the same release before relying on output. Do not use floating default branches, `latest`, an older parser or v2/dual-contract compatibility.
-- `/sonar` defaults to planning/read-only local preflight. Validate results, exit codes, canonical v1 schema/semantics, Python/Go/JavaScript/TypeScript coverage formats, exact task revision, candidate provenance, safe isolated target and full coverage with `skills/sonar-scan/scripts/sonar_result.py`; distinguish `preflight-ready` readiness from actual submitted scan findings/gate outcomes, blocked policy, unavailable/stale/race/timeout evidence and incomplete coverage. Offline preflight records capability as `not-evaluated` and cannot establish cloud plan/project/visibility/analysis-mode eligibility; the pinned shared CLI verifies capability immediately before any explicit upload, and submitted results must carry coherent CLI-verified capability evidence.
-- `/sonar --fix` explicitly authorizes bounded remediation of scoped actionable findings using repository conventions and tests. Preserve repository attempt budgets and limits, do not hide findings, change settings/exclusions/quality gates, weaken tests or edit unrelated code, and never push or create PRs from this command.
-- Cloud scan/upload is never implicit. It requires explicit user authorization, a clean committed candidate, an isolated target in the repository's reserved namespace and a developer-supplied environment credential (for example `SONAR_TOKEN` when documented by the repository, never passed as an argument or written to logs/results); the pinned shared CLI verifies capability before uploading and blocks when eligibility is unavailable. Do not create projects, change settings or paid plans, target official main/PR analysis, look up credentials or run arbitrary fallback scans.
-- Missing credentials, rejected upload, unsupported repositories, unsafe targets, stale or partial evidence and timeouts are reported as blocked/unsupported/unavailable rather than passed. Use repository-documented fallback such as IDE Connected Mode or manual verification when local isolation is unavailable.
-- Local preflight is advisory only and never replaces authoritative exact-head CI/Sonar checks or human merge gates. `create-pr`, `stack-pr`, `/pr`, `/implement` and `/workflow` integrate it optionally without duplicate scans or making it a hard dependency. The `sonar-scan` skill and OpenCode command bundle keep independent release versioning (see [the release process](docs/releases.md)).
 
 ## Work tracking (optional)
 
@@ -213,7 +207,6 @@ Ask your agent to:
 - Use `stack-pr` for dependent multi-PR changes; it coordinates `create-pr` and `monitor-pr` and uses the repository-approved stack tool.
 - Use `monitor-pr` to monitor PR #123 in the active repository without changing code.
 - Use `monitor-pr` to report the status of every layer in an existing PR stack.
-- Use `sonar-scan` to discover a repository-local Sonar preflight, validate its advisory result and report findings or fallback limitations.
 - Use `track-work` to register issue work in a configured GitHub Project, update statuses and next actions, reconcile existing items or maintain completed work.
 
 For direct read-only monitoring, pass the actual required checks defined by your repository:
@@ -233,7 +226,6 @@ A successful CI run on `main` automatically publishes a GitHub Release for each 
 ```sh
 python3 -m unittest discover -s tests -v
 python3 -m unittest discover -s skills/monitor-pr/scripts -v
-python3 -m unittest discover -s skills/sonar-scan/scripts -v
 python3 -m unittest discover -s skills/track-work/scripts -v
 ```
 

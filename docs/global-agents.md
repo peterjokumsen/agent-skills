@@ -70,48 +70,6 @@ Before opening or updating a PR, review the complete diff for:
 
 Resolve actionable findings before requesting human review.
 
-## Optional local Sonar preflight
-
-- Discover a repository-documented wrapper around the pinned
-  shared `sonar-local` binary and its canonical v1 result
-  contract from repository instructions before relying on
-  it. Verify the documented checksum/install evidence and
-  exact `sonar-local --version` check; fail closed on missing,
-  unpinned or mismatched versions. Do not hardcode project,
-  organization, host, credential, language or stack details,
-  never invent an arbitrary scanner command and do not
-  duplicate scanner, Sonar API or tool installation logic.
-- Default preflight is read-only/advisory and records cloud
-  capability as `not-evaluated`; it cannot establish
-  plan/project/visibility/analysis-mode eligibility. Do not
-  require capability evidence to plan or run preflight. Cloud
-  upload requires explicit user authorization, a clean
-  committed candidate, a safe isolated target in the reserved
-  namespace and developer-supplied credentials through the
-  environment only; the pinned shared CLI verifies capability
-  immediately before uploading and blocks if eligibility cannot
-  be established. Never create projects, change settings,
-  exclusions, quality gates, plans or paid services, target
-  official main/pull-request analysis, search for credentials
-  or bypass owner approval.
-- Validate canonical v1 result schema/semantics, process exit
-  status, candidate provenance, submitted-analysis task
-  revision attribution, submitted-result capability evidence
-  produced by the CLI's pre-upload check, target safety and
-  full coverage (including Python/TypeScript formats).
-  Distinguish preflight-ready readiness from actual submitted
-  scan findings/gate outcomes, and report blocked, unsupported,
-  unavailable, stale, timeout/race, incomplete-coverage and
-  gate/finding outcomes distinctly; missing evidence is never
-  a pass.
-- If the repository is unsupported or the wrapper/binary is
-  unavailable/incompatible, report the limitation and use a
-  documented fallback such as IDE Connected Mode or manual
-  verification. Local and IDE analysis never replace
-  authoritative exact-head CI/Sonar checks or human merge
-  gates; preserve existing remediation attempt budgets and do
-  not hide findings, weaken tests or widen scope.
-
 ## Delivery
 
 - Follow repository-specific issue, branch, commit, PR
