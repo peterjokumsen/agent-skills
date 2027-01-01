@@ -16,7 +16,7 @@ from track_work_core import (  # noqa: E402
     load_plan_file, normalize_related, parse_ref, render_handover,
     resolve_config, validate_discussion, validate_plan_data,
 )
-from track_work_github import GhClient  # noqa: E402
+from track_work_github import GhClient, PROJECT_ITEMS_QUERY  # noqa: E402
 from track_work_service import discover_project, maintain, reconcile  # noqa: E402
 
 NOW = datetime(2027, 1, 1, tzinfo=timezone.utc)
@@ -1204,6 +1204,13 @@ class CliAndGithubTests(unittest.TestCase):
         except TrackWorkError as exc:
             return exc
         self.fail("expected TrackWorkError")
+
+    def test_project_items_query_selects_timestamps_on_concrete_value_types(self):
+        self.assertIn("updatedAt", PROJECT_ITEMS_QUERY)
+        self.assertIn("ProjectV2ItemFieldSingleSelectValue{name optionId updatedAt",
+                      PROJECT_ITEMS_QUERY)
+        self.assertIn("ProjectV2ItemFieldTextValue{text updatedAt",
+                      PROJECT_ITEMS_QUERY)
 
     def test_gh_client_parses_item_and_field_value_timestamps(self):
         item = GhClient._parse_item({

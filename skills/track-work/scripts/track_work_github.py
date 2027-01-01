@@ -20,10 +20,10 @@ items(first:100,after:$after,archivedStates:[ARCHIVED,NOT_ARCHIVED]){
   nodes{id type isArchived updatedAt content{__typename
     ... on Issue{id number title url state stateReason closed closedAt
       repository{nameWithOwner}}}
-    fieldValues(first:50){nodes{__typename updatedAt
-      ... on ProjectV2ItemFieldSingleSelectValue{name optionId
+    fieldValues(first:50){nodes{__typename
+      ... on ProjectV2ItemFieldSingleSelectValue{name optionId updatedAt
         field{... on ProjectV2FieldCommon{id name}}}
-      ... on ProjectV2ItemFieldTextValue{text
+      ... on ProjectV2ItemFieldTextValue{text updatedAt
         field{... on ProjectV2FieldCommon{id name}}}}}}}
 """
 PROJECT_QUERY = (
