@@ -26,6 +26,12 @@ jobs:
         run: python3 -m unittest discover -s skills/sonar-scan/scripts -v
       - name: Test track-work
         run: python3 -m unittest discover -s skills/track-work/scripts -v
+      - name: Measure cleanup planner coverage
+        run: |
+          python3 -m pip install --disable-pip-version-check --only-binary :all: coverage==7.18.0
+          coverage run --source=commands/opencode -m unittest tests.test_cleanup_plan -v
+          coverage report --include='commands/opencode/cleanup_plan.py' --fail-under=80
+          coverage xml --include='commands/opencode/cleanup_plan.py' -o coverage.xml
 
   snyk:
     name: Snyk code scan (optional)

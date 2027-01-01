@@ -12,8 +12,8 @@ usage() {
     cat <<'EOF'
 Usage: install-commands.sh [--force] [--destination DIR]
 
-Copy OpenCode command templates from commands/opencode/ into the OpenCode
-commands directory.
+Copy OpenCode command templates and their supporting helper scripts from
+commands/opencode/ into the OpenCode commands directory.
 
 Options:
   -d, --destination DIR  Install into DIR instead of
@@ -83,8 +83,14 @@ if [ -z "$destination" ]; then
 fi
 
 [ -d "$source_dir" ] || fail "source command directory not found: $source_dir"
-set -- "$source_dir"/*.md
-[ -f "$1" ] || fail "no command files found in: $source_dir"
+found_source=0
+for candidate in "$source_dir"/*.md "$source_dir"/*.py; do
+    if [ -f "$candidate" ]; then
+        found_source=1
+        break
+    fi
+done
+[ "$found_source" -eq 1 ] || fail "no command files found in: $source_dir"
 
 if ! mkdir -p -- "$destination"; then
     fail "cannot create destination directory: $destination"
@@ -97,7 +103,8 @@ overwritten=0
 conflicts=0
 blocked=0
 
-for source in "$source_dir"/*.md; do
+for source in "$source_dir"/*.md "$source_dir"/*.py; do
+    [ -f "$source" ] || continue
     name=${source##*/}
     target="$destination/$name"
 
