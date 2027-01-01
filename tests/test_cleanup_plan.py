@@ -1325,28 +1325,34 @@ class CleanupLocalFilesTests(unittest.TestCase):
         )
         self.assertTrue(path.exists())
 
+        review_path = os.path.realpath(str(path))
+        wrong_digest = {review_path: "0" * 64}
+        wrong_path = {
+            review_path + "x": item["discard"]["confirmation_digest"]
+        }
+        valid_discard = {
+            review_path: item["discard"]["confirmation_digest"]
+        }
         with self.assertRaisesRegex(cleanup.EvidenceError, "confirmed unused"):
             self.apply(plan, confirm_unused=[str(path)])
         with self.assertRaisesRegex(cleanup.EvidenceError, "discard confirmation digest"):
             self.apply(
                 plan,
                 confirm_unused=[str(path)],
-                confirm_discard={os.path.realpath(str(path)): "0" * 64},
+                confirm_discard=wrong_digest,
             )
         with self.assertRaisesRegex(cleanup.EvidenceError, "reviewable worktree"):
             self.apply(
                 plan,
                 confirm_unused=[str(path)],
-                confirm_discard={os.path.realpath(str(path)) + "x": item["discard"]["confirmation_digest"]},
+                confirm_discard=wrong_path,
             )
         self.assertTrue(path.exists())
 
         result = self.apply(
             plan,
             confirm_unused=[str(path)],
-            confirm_discard={
-                os.path.realpath(str(path)): item["discard"]["confirmation_digest"]
-            },
+            confirm_discard=valid_discard,
         )
         action = next(
             action for action in result["actions"]
@@ -1451,13 +1457,14 @@ class CleanupLocalFilesTests(unittest.TestCase):
         active_item = find_worktree(active_plan, active_path, "excluded")
         self.assertEqual(active_item["classification"], "in_use")
         self.assertFalse(active_item["discard"]["eligible"])
+        active_discard = {
+            os.path.realpath(str(active_path)): "0" * 64
+        }
         with self.assertRaisesRegex(cleanup.EvidenceError, "reviewable worktree"):
             self.apply(
                 active_plan,
                 confirm_unused=[str(active_path)],
-                confirm_discard={
-                    os.path.realpath(str(active_path)): "0" * 64
-                },
+                confirm_discard=active_discard,
             )
         self.assertTrue(active_path.exists())
 
