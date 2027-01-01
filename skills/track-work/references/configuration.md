@@ -90,10 +90,32 @@ before mutations. Omitted fields and sections are preserved.
 State rules:
 
 - Open issues cannot be assigned Done.
-- Closed-completed issues require Done when status is supplied.
+- Closed-completed issues require Done when status is resolved or supplied.
 - Closed-not-planned issues cannot be assigned Done.
 - `--issue-only` on `update`/`reconcile` skips project discovery and updates
   only issue labels/handover metadata when explicitly authorized.
+
+## Field-level reconciliation and conflicts
+
+When a plan omits a shared field (`Status`, `Next action`, `Waiting on`),
+reconciliation resolves the project field and issue handover deterministically:
+
+1. An explicit plan value wins for both stores.
+2. If only one store has a value, that value is promoted to the other; nothing
+   is cleared.
+3. If both stores differ, the newer timestamp wins: project field/item
+   update time versus handover `Last meaningful update`. This promotes newer
+   issue-only handover metadata to a stale project field and preserves newer
+   intentional project edits by updating the handover.
+4. If values differ with equal or unknown timestamps, fail closed before writes
+   with `reconciliation_conflict`; supply an explicit value to resolve.
+
+`Priority` and `Discussion` remain project-only and are preserved when
+unspecified. `Related issues and PRs` and `Outstanding findings or blockers`
+remain issue-only. Dry-run and unchanged reconciliation perform no writes.
+After a partial project or issue failure, re-running the same command or an
+explicit plan recovers the remaining side in either direction without
+duplicates.
 
 ## Output and exit codes
 

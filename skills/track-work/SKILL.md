@@ -18,9 +18,11 @@ assume installed absolute paths.
   fields/options/views, close issues or invent conversation links.
 - Preserve human-authored issue content and concurrent edits. Only the marked
   agent-managed handover section may be rewritten; preserve everything outside
-  its markers.
+  its markers. Re-read the issue immediately before body mutation and fail
+  closed on concurrent edits or malformed markers.
 - Mark an item Done only when its issue is closed as completed and acceptance
   is verified. Open or closed-as-not-planned issues cannot be marked Done.
+  Maintenance corrects any closed-not-planned item mistakenly marked Done.
 - Never publish credentials, private conversation links or sensitive
   information into public issues. Project `Discussion` metadata is not copied
   into issue handover sections.
@@ -97,6 +99,15 @@ are matched by issue content and reconciled in place, so re-running is safe.
 Unspecified project fields and human issue content are preserved. Closed
 completed issues require Done; closed not-planned and open issues reject Done.
 
+Reconciliation is field-level and deterministic. Explicit plan values win.
+Otherwise project and handover values are compared: a missing side is filled
+without clearing the other, and when both differ the newer timestamp (project
+field/item update time versus handover Last meaningful update) wins so stale
+project fields cannot overwrite newer issue-only metadata and stale handovers
+cannot discard newer human project edits. Conflicting values with equal or
+unknown timestamps fail closed before writes; supply the explicit value.
+Unchanged reconciliation performs no writes.
+
 ## Issue-only updates and partial failures
 
 When project access or permissions are unavailable, explicitly authorize issue
@@ -113,6 +124,15 @@ responses are verified by read-back before reporting success. Re-run the same
 idempotent command to recover remaining changes; retries preserve existing
 labels, sections and project fields without duplicates.
 
+GitHub issue updates have no atomic conditional-body precondition. The script
+therefore re-reads current issue content immediately before mutation, verifies
+the state/body/markers still match the planned snapshot, and fails closed with
+`concurrent_edit` or `handover_malformed` instead of overwriting concurrent
+human or agent changes. Retry after the conflict to reconcile against the new
+content. See [issue-handover.md](references/issue-handover.md) for the bounded
+read-before-write limitation and why the body section is retained rather than
+replaced by a separate agent comment.
+
 ## Maintain completed and reopened work
 
 Use maintenance as an agent-driven fallback when native project automation is
@@ -126,9 +146,14 @@ python3 <skill-dir>/scripts/track_work.py maintain
 Maintenance marks closed-as-completed issues Done, archives only closed
 completed Done items after the archive window (`--archive-days`, default 14),
 and restores reopened/open issues (including archived items marked Done) to
-active Backlog tracking while updating an existing Done handover section.
-Closed-as-not-planned issues are distinguished and are neither marked Done nor
-archived. Open items are never archived and no issue is closed. See
+active Backlog tracking. It keeps project fields and marked issue handovers in
+sync for completed, reopened, archived and closed-not-planned items, including
+archived items and cases where native automation already changed project
+Status. Closed-not-planned items mistakenly marked Done by native automation
+are corrected to a non-Done status and are never archived. Open items are never
+archived and no issue is closed. Failed handover updates remain visible in the
+results/errors and are retried on later maintenance runs; a completed item is
+not archived until its handover synchronizes. See
 [automation.md](references/automation.md) for the native-automation boundary.
 
 ## Integrate with PR workflows

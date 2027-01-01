@@ -10,7 +10,11 @@ filters. Do not attempt to simulate unsupported workflow mutations.
 
 Recommended owner-managed configuration where the plan supports it:
 
-- Keep `Item closed` enabled so closed-completed issues become Done.
+- Disable the built-in `Item closed` workflow or otherwise prevent it from
+  marking closed-not-planned/abandoned issues Done, since that trigger applies
+  to every closure reason (not only completed work). Where the workflow remains
+  enabled, agent-driven maintenance corrects any closed-not-planned item found
+  Done, but prevention belongs in the project workflow UI.
 - Disable automatic issue closure and PR-merge-driven status changes that
   would mark or close incomplete issues. A merged PR is not proof that issue
   acceptance criteria are satisfied.
@@ -19,6 +23,10 @@ Recommended owner-managed configuration where the plan supports it:
 - Review built-in automation counts before enabling repository auto-add rules.
   Prefer explicit registration and maintenance updates over broad auto-add
   rules that consume limited workflow slots.
+
+Because the public API does not expose built-in workflow trigger/filter
+mutations for these settings, report any required change as manual project UI
+work rather than attempting unsupported GraphQL mutations.
 
 ## Agent-driven maintenance
 
@@ -32,14 +40,21 @@ python3 <skill-dir>/scripts/track_work.py maintain --archive-days 14
 
 Maintenance behavior:
 
-- Closed-completed issues whose Status is not Done are marked Done.
+- Closed-completed issues whose Status is not Done are marked Done, and their
+  marked handover is synchronized to Done including when project Status was
+  already updated by native automation.
 - Closed-completed issues marked Done (including those just marked Done) are
-  archived only when their close time is at least the archive window old.
-- Closed-not-planned issues are reported as skipped, are not marked Done and
-  are not archived.
+  archived only when their close time is at least the archive window old and
+  their handover synchronized without error.
+- Closed-not-planned issues are reported as skipped, are not marked Done, are
+  not archived, and are corrected to a non-Done status (and matching handover)
+  if native automation marked them Done.
 - Open issues are never archived. Open issues (including reopened items found
-  archived or marked Done) are restored to active Backlog tracking; an
-  existing Done handover section is updated in place.
+  archived or marked Done) are restored to active Backlog tracking; stale
+  handover status is corrected even when the project field was already
+  restored, and later maintenance reconciles other shared fields/markers.
+- Archived completed items are still inspected so stale handovers and failed
+  handover updates remain discoverable and retryable on subsequent runs.
 - Issues are never closed, reopened, edited outside the managed handover
   section or otherwise mutated. The script changes project fields/archive
   state and the marked issue handover section.

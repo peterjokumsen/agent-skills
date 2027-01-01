@@ -13,8 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import track_work as cli  # noqa: E402
 from track_work_core import (  # noqa: E402
     HANDOVER_END, HANDOVER_START, Config, IssueInfo, TrackWorkError,
-    load_plan_file, normalize_related, parse_ref, resolve_config,
-    validate_discussion, validate_plan_data,
+    load_plan_file, normalize_related, parse_ref, render_handover,
+    resolve_config, validate_discussion, validate_plan_data,
 )
 from track_work_github import GhClient  # noqa: E402
 from track_work_service import discover_project, maintain, reconcile  # noqa: E402
@@ -87,13 +87,16 @@ class ProjectStub:
 
 
 class ItemStub:
-    def __init__(self, item_id, issue, values=None, archived=False):
+    def __init__(self, item_id, issue, values=None, archived=False,
+                 updated_at=None, field_updated_at=None):
         self.id, self.content_type = item_id, "ISSUE"
         self.content_id, self.issue_url = issue.id, issue.url
         self.repo, self.state = issue.repo, issue.state
         self.state_reason, self.closed_at = issue.state_reason, issue.closed_at
         self.archived = archived
         self.values = dict(values or {})
+        self.updated_at = updated_at
+        self.field_updated_at = dict(field_updated_at or {})
 
 
 class FakeClient:
@@ -120,6 +123,10 @@ class FakeClient:
         self.fail_body_permission = False
         self.fail_unarchive_ambiguous_once = False
         self.get_issue_hook = None
+        self.get_issue_hook_at = None
+        self.get_issue_hook_at_hook = None
+        self.now = NOW
+        self.issue_get_count = 0
 
     def find_project(self, owner, selector_type, selector):
         self.lookup = (owner, selector_type, selector)
@@ -146,9 +153,15 @@ class FakeClient:
         return result
 
     def get_issue(self, ref):
+        self.issue_get_count += 1
         if self.get_issue_hook is not None:
             hook = self.get_issue_hook
             self.get_issue_hook = None
+            hook(self)
+        elif self.get_issue_hook_at == self.issue_get_count and self.get_issue_hook_at_hook:
+            hook = self.get_issue_hook_at_hook
+            self.get_issue_hook_at = None
+            self.get_issue_hook_at_hook = None
             hook(self)
         issue = self.issues.get(ref.key)
         if issue is None:
@@ -161,10 +174,16 @@ class FakeClient:
                 return issue
         raise AssertionError("unknown issue id")
 
+    def _stamp(self):
+        return self.now.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace(
+            "+00:00", "Z"
+        )
+
     def add_item(self, project_id, content_id):
         self.add_calls += 1
         issue = self._issue_by_id(content_id)
-        item = ItemStub(f"item-{len(self.project.items) + 1}", issue)
+        item = ItemStub(f"item-{len(self.project.items) + 1}", issue,
+                        updated_at=self._stamp())
         if self.fail_add_ambiguous_once:
             self.fail_add_ambiguous_once = False
             self.project.items.append(item)
@@ -186,6 +205,8 @@ class FakeClient:
             self.fail_set_fields.remove(field.name)
             raise TrackWorkError("api_error", "simulated project write failure", 4)
         item.values[field.name] = display
+        item.field_updated_at[field.name] = self._stamp()
+        item.updated_at = self._stamp()
         self.set_calls.append((field.name, display, item_id))
         if field.name in self.ambiguous_set_fields:
             self.ambiguous_set_fields.remove(field.name)
@@ -248,6 +269,13 @@ class SpecStub:
 
 def make_spec(ref, related=None, blockers=None, **fields):
     return SpecStub(parse_ref(ref), fields, related, blockers)
+
+
+def handover_body(status="In progress", next_action="Act", waiting_on="Agent",
+                  related="None recorded", blockers="None recorded",
+                  last_update="2026-12-20T00:00:00Z"):
+    return render_handover(status, next_action, waiting_on, related, blockers,
+                           last_update)
 
 
 class ConfigAndPathTests(unittest.TestCase):
@@ -411,6 +439,7 @@ class ReconcileSyncTests(unittest.TestCase):
         return Config(**values)
 
     def run_sync(self, specs, dry_run=False, issue_only=False, now=NOW):
+        self.client.now = now
         project = None if issue_only else self.client.get_project(self.project.id)
         return reconcile(self.client, self.cfg(issue_only=issue_only), specs, project,
                          dry_run, now=now)
@@ -688,6 +717,184 @@ class ReconcileSyncTests(unittest.TestCase):
         self.assertEqual(ctx.exception.kind, "issue_not_found")
         self.assertEqual(self.client.add_calls, 0)
 
+    def _seed_item_with_handover(self, values, handover, field_time, handover_time):
+        issue = self.client.issues["owner/a#1"]
+        issue.labels = ["development-hq"]
+        issue.body = f"Human intro\n\n{handover}"
+        item = ItemStub(
+            "item-a", issue, values,
+            updated_at=field_time,
+            field_updated_at={name: field_time for name in values},
+        )
+        self.project.items.append(item)
+        return issue, item
+
+    def test_newer_issue_only_handover_reconciles_stale_project_fields(self):
+        issue, item = self._seed_item_with_handover(
+            {"Status": "In progress", "Next action": "Old action", "Waiting on": "Agent"},
+            handover_body(status="In progress", next_action="Old action",
+                          waiting_on="Agent", last_update="2026-12-20T00:00:00Z"),
+            "2026-12-20T00:00:00Z", "2026-12-20T00:00:00Z",
+        )
+        issue_only = self.run_sync([
+            make_spec("owner/a#1", status="Review", waiting_on="Peter",
+                      next_action="New action")
+        ], issue_only=True, now=NOW)
+        self.assertTrue(issue_only["ok"])
+        self.assertEqual(self.client.set_calls, [])
+        self.assertIn("**Status:** Review", issue.body)
+        self.client.set_calls.clear()
+        self.client.body_calls.clear()
+        self.client.label_add_calls.clear()
+        report = self.run_sync([make_spec("owner/a#1")], now=NOW + timedelta(hours=1))
+        self.assertTrue(report["ok"])
+        values = self.project.items[0].values
+        self.assertEqual(values["Status"], "Review")
+        self.assertEqual(values["Next action"], "New action")
+        self.assertEqual(values["Waiting on"], "Peter")
+        self.assertEqual({call[0] for call in self.client.set_calls},
+                         {"Status", "Next action", "Waiting on"})
+        self.assertEqual(self.client.body_calls, [])
+        self.assertIn("Human intro", self.client.issues["owner/a#1"].body)
+
+    def test_newer_project_edit_wins_and_updates_stale_handover(self):
+        project_time = "2027-01-01T00:00:00Z"
+        issue, _item = self._seed_item_with_handover(
+            {"Status": "Blocked", "Next action": "Human action", "Waiting on": "Peter"},
+            handover_body(status="In progress", next_action="Old action",
+                          waiting_on="Agent", last_update="2026-12-20T00:00:00Z"),
+            project_time, "2026-12-20T00:00:00Z",
+        )
+        report = self.run_sync([make_spec("owner/a#1")], now=NOW + timedelta(hours=1))
+        self.assertTrue(report["ok"])
+        self.assertEqual(self.client.set_calls, [])
+        body = issue.body
+        self.assertIn("**Status:** Blocked", body)
+        self.assertIn("**Next action:** Human action", body)
+        self.assertIn("**Waiting on:** Peter", body)
+        self.assertIn("Human intro", body)
+
+    def test_conflicting_project_and_handover_fields_fail_closed(self):
+        timestamp = "2027-01-01T00:00:00Z"
+        issue, item = self._seed_item_with_handover(
+            {"Status": "Review", "Next action": "Act", "Waiting on": "Agent"},
+            handover_body(status="In progress", next_action="Act", waiting_on="Agent",
+                          last_update=timestamp),
+            timestamp, timestamp,
+        )
+        original_body = issue.body
+        with self.assertRaises(TrackWorkError) as ctx:
+            self.run_sync([make_spec("owner/a#1")])
+        self.assertEqual(ctx.exception.kind, "reconciliation_conflict")
+        self.assertEqual(ctx.exception.exit_code, 2)
+        self.assertEqual((self.client.add_calls, self.client.set_calls,
+                          self.client.body_calls, self.client.label_add_calls),
+                         (0, [], [], []))
+        self.assertEqual(issue.body, original_body)
+        self.assertEqual(item.values["Status"], "Review")
+
+    def test_unchanged_reconciliation_is_write_free_with_newer_handover(self):
+        issue, _item = self._seed_item_with_handover(
+            {"Status": "In progress", "Next action": "Act", "Waiting on": "Agent"},
+            handover_body(status="In progress", next_action="Act", waiting_on="Agent",
+                          last_update="2027-01-01T00:00:00Z"),
+            "2026-12-20T00:00:00Z", "2027-01-01T00:00:00Z",
+        )
+        before = issue.body
+        report = self.run_sync([make_spec("owner/a#1")], now=NOW + timedelta(hours=1))
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["summary"]["unchanged"], 1)
+        self.assertEqual((self.client.add_calls, self.client.set_calls,
+                          self.client.body_calls, self.client.label_add_calls),
+                         (0, [], [], []))
+        self.assertEqual(issue.body, before)
+
+    def test_partial_handover_write_failure_recovers_on_retry(self):
+        item = make_spec("owner/a#1", status="Review", waiting_on="Agent",
+                         next_action="Act")
+        self.client.fail_body_permission = True
+        failed = self.run_sync([item])
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["partial"])
+        self.assertEqual(failed["results"][0]["sync_status"], "partial")
+        self.assertTrue(any(entry["stage"] == "issue_handover"
+                            for entry in failed["errors"]))
+        self.assertEqual(self.project.items[0].values["Status"], "Review")
+        self.assertEqual(self.client.body_calls, [])
+        self.client.fail_body_permission = False
+        retry = self.run_sync([item])
+        self.assertTrue(retry["ok"])
+        self.assertIn("**Status:** Review", self.client.issues["owner/a#1"].body)
+        self.assertEqual(self.client.add_calls, 1)
+
+    def test_concurrent_human_edit_between_read_and_write_fails_closed(self):
+        issue = self.client.issues["owner/a#1"]
+        issue.labels = ["development-hq"]
+        issue.body = "Human intro\n"
+
+        def human_edit(client):
+            client.issues["owner/a#1"].body += "Concurrent human edit\n"
+
+        self.client.get_issue_hook_at = 2
+        self.client.get_issue_hook_at_hook = human_edit
+        item = make_spec("owner/a#1", status="Review", waiting_on="Peter",
+                         next_action="Review change")
+        report = self.run_sync([item], issue_only=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(self.client.body_calls, [])
+        errors = report["errors"]
+        self.assertTrue(any(entry["kind"] == "concurrent_edit" for entry in errors))
+        body = self.client.issues["owner/a#1"].body
+        self.assertEqual(body, "Human intro\nConcurrent human edit\n")
+        retry = self.run_sync([item], issue_only=True)
+        self.assertTrue(retry["ok"])
+        body = self.client.issues["owner/a#1"].body
+        self.assertIn("Human intro\nConcurrent human edit\n", body)
+        self.assertIn("**Status:** Review", body)
+        self.assertEqual(body.count(HANDOVER_START), 1)
+
+    def test_concurrent_agent_update_and_malformed_markers_fail_closed(self):
+        issue = self.client.issues["owner/a#1"]
+        issue.labels = ["development-hq"]
+        original = handover_body(status="In progress", next_action="Act",
+                                 waiting_on="Agent")
+        issue.body = f"Human intro\n\n{original}\n"
+
+        def other_agent(client):
+            current = client.issues["owner/a#1"]
+            current.body = current.body.replace(
+                "**Status:** In progress", "**Status:** Blocked"
+            )
+
+        self.client.get_issue_hook_at = 2
+        self.client.get_issue_hook_at_hook = other_agent
+        report = self.run_sync([
+            make_spec("owner/a#1", status="Review", waiting_on="Peter",
+                      next_action="Act")
+        ], issue_only=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(self.client.body_calls, [])
+        self.assertTrue(any(entry["kind"] == "concurrent_edit"
+                            for entry in report["errors"]))
+        self.assertIn("**Status:** Blocked", self.client.issues["owner/a#1"].body)
+        self.assertNotIn("**Status:** Review", self.client.issues["owner/a#1"].body)
+
+        def corrupt_markers(client):
+            current = client.issues["owner/a#1"]
+            current.body += f"\n{HANDOVER_START}\n"
+
+        self.client.issue_get_count = 0
+        self.client.get_issue_hook_at = 2
+        self.client.get_issue_hook_at_hook = corrupt_markers
+        report = self.run_sync([
+            make_spec("owner/a#1", status="Review", waiting_on="Peter",
+                      next_action="Act")
+        ], issue_only=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(self.client.body_calls, [])
+        self.assertTrue(any(entry["kind"] == "handover_malformed"
+                            for entry in report["errors"]))
+
 
 class MaintainTests(unittest.TestCase):
     def setUp(self):
@@ -706,9 +913,10 @@ class MaintainTests(unittest.TestCase):
         self.project.items.append(ItemStub(f"item-{number}", issue, values, archived))
         return issue
 
-    def run_maintain(self, dry_run=False, archive_days=14):
+    def run_maintain(self, dry_run=False, archive_days=14, now=NOW):
+        self.client.now = now
         return maintain(self.client, self.client.get_project(self.project.id),
-                        dry_run, archive_days, now=NOW)
+                        dry_run, archive_days, now=now)
 
     def test_completed_items_mark_done_and_archive_only_after_window(self):
         self.add_item(1, "CLOSED", "COMPLETED", self.iso_days_ago(20), {"Status": "Done"})
@@ -722,12 +930,18 @@ class MaintainTests(unittest.TestCase):
         self.add_item(9, "CLOSED", "COMPLETED", self.iso_days_ago(90),
                       {"Status": "Done"}, archived=True)
         dry = self.run_maintain(dry_run=True)
-        self.assertEqual(dry["summary"], {"marked_done": 2, "archived": 3,
-                                          "restored": 1, "skipped": 2})
+        self.assertEqual(dry["summary"], {
+            "marked_done": 2, "archived": 3, "restored": 1, "skipped": 2,
+            "handovers_updated": 9, "project_fields_updated": 0,
+            "corrected": 0, "failed": 0,
+        })
         self.assertEqual((self.client.set_calls, self.client.archive_calls), ([], []))
         applied = self.run_maintain()
-        self.assertEqual(applied["summary"], {"marked_done": 2, "archived": 3,
-                                              "restored": 1, "skipped": 2})
+        self.assertEqual(applied["summary"], {
+            "marked_done": 2, "archived": 3, "restored": 1, "skipped": 2,
+            "handovers_updated": 9, "project_fields_updated": 0,
+            "corrected": 0, "failed": 0,
+        })
         archived = sorted(i.id for i in self.project.items if i.archived)
         self.assertEqual(archived, ["item-1", "item-2", "item-4", "item-9"])
         self.assertEqual(self.project.items[3].values["Status"], "Done")
@@ -767,6 +981,143 @@ class MaintainTests(unittest.TestCase):
         self.assertEqual(second["summary"]["archived"], 0)
         with self.assertRaises(TrackWorkError):
             maintain(self.client, self.project, True, -1, now=NOW)
+
+    def test_native_done_with_stale_handover_is_corrected_even_when_archived(self):
+        issue = self.add_item(
+            1, "CLOSED", "COMPLETED", self.iso_days_ago(20),
+            {"Status": "Done", "Next action": "Ship it", "Waiting on": "Agent"},
+            archived=True,
+            body="Human intro\n\n" + handover_body(
+                status="In progress", next_action="Ship it", waiting_on="Agent",
+                last_update="2026-12-01T00:00:00Z",
+            ),
+        )
+        report = self.run_maintain()
+        self.assertTrue(report["ok"])
+        body = self.client.issues[issue.ref].body
+        self.assertIn("Human intro", body)
+        self.assertIn("**Status:** Done", body)
+        self.assertIn("**Next action:** Ship it", body)
+        self.assertEqual(self.client.set_calls, [])
+        self.assertEqual(self.client.archive_calls, [])
+        self.assertEqual(report["summary"]["handovers_updated"], 1)
+        before = (list(self.client.set_calls), list(self.client.archive_calls),
+                  list(self.client.body_calls))
+        rerun = self.run_maintain()
+        self.assertTrue(rerun["ok"])
+        self.assertEqual((self.client.set_calls, self.client.archive_calls,
+                          self.client.body_calls), before)
+
+    def test_failed_handover_update_remains_discoverable_and_retryable(self):
+        issue = self.add_item(
+            1, "CLOSED", "COMPLETED", self.iso_days_ago(20),
+            {"Status": "In progress"}, body="Human intro\n",
+        )
+        self.client.fail_body_permission = True
+        failed = self.run_maintain()
+        self.assertFalse(failed["ok"])
+        self.assertEqual(self.project.items[0].values["Status"], "Done")
+        self.assertEqual(self.client.archive_calls, [])
+        self.assertEqual(self.client.body_calls, [])
+        self.assertTrue(any(entry["stage"] == "issue_handover"
+                            for entry in failed["errors"]))
+        still_failing = self.run_maintain()
+        self.assertFalse(still_failing["ok"])
+        self.assertTrue(any(entry["stage"] == "issue_handover"
+                            for entry in still_failing["errors"]))
+        self.assertEqual(self.client.archive_calls, [])
+        self.client.fail_body_permission = False
+        recovered = self.run_maintain()
+        self.assertTrue(recovered["ok"])
+        self.assertEqual(self.client.archive_calls, [self.project.items[0].id])
+        body = self.client.issues[issue.ref].body
+        self.assertIn("Human intro", body)
+        self.assertIn("**Status:** Done", body)
+        before = (list(self.client.set_calls), list(self.client.archive_calls),
+                  list(self.client.body_calls))
+        final = self.run_maintain()
+        self.assertTrue(final["ok"])
+        self.assertEqual((self.client.set_calls, self.client.archive_calls,
+                          self.client.body_calls), before)
+
+    def test_closed_not_planned_done_is_corrected_and_never_archived(self):
+        issue = self.add_item(
+            1, "CLOSED", "NOT_PLANNED", self.iso_days_ago(30),
+            {"Status": "Done", "Next action": "Drop", "Waiting on": "Agent"},
+            body="Human intro\n\n" + handover_body(
+                status="Done", next_action="Drop", waiting_on="Agent",
+                last_update="2026-12-01T00:00:00Z",
+            ),
+        )
+        report = self.run_maintain()
+        self.assertTrue(report["ok"])
+        item = self.project.items[0]
+        self.assertEqual(item.values["Status"], "Backlog")
+        body = self.client.issues[issue.ref].body
+        self.assertIn("Human intro", body)
+        self.assertIn("**Status:** Backlog", body)
+        self.assertNotIn("**Status:** Done", body)
+        self.assertEqual(self.client.archive_calls, [])
+        self.assertFalse(item.archived)
+        self.assertEqual(report["summary"]["corrected"], 1)
+        before = (list(self.client.set_calls), list(self.client.archive_calls),
+                  list(self.client.body_calls))
+        rerun = self.run_maintain()
+        self.assertTrue(rerun["ok"])
+        self.assertEqual((self.client.set_calls, self.client.archive_calls,
+                          self.client.body_calls), before)
+        self.assertFalse(item.archived)
+
+    def test_reopened_native_status_with_stale_done_handover_is_corrected(self):
+        issue = self.add_item(
+            1, "OPEN", "REOPENED", None,
+            {"Status": "In progress", "Next action": "Resume", "Waiting on": "Agent"},
+            body="Human intro\n\n" + handover_body(
+                status="Done", next_action="Resume", waiting_on="Agent",
+                last_update="2026-12-01T00:00:00Z",
+            ),
+        )
+        report = self.run_maintain()
+        self.assertTrue(report["ok"])
+        self.assertEqual(self.client.set_calls, [])
+        self.assertEqual(self.client.archive_calls, [])
+        body = self.client.issues[issue.ref].body
+        self.assertIn("**Status:** In progress", body)
+        self.assertNotIn("**Status:** Done", body)
+        self.assertIn("Human intro", body)
+        before = list(self.client.body_calls)
+        rerun = self.run_maintain()
+        self.assertTrue(rerun["ok"])
+        self.assertEqual(self.client.body_calls, before)
+
+    def test_maintenance_concurrent_human_edit_fails_closed_then_retries(self):
+        issue = self.add_item(
+            1, "OPEN", "REOPENED", None,
+            {"Status": "In progress", "Next action": "Resume", "Waiting on": "Agent"},
+            body="Human intro\n\n" + handover_body(
+                status="Done", next_action="Resume", waiting_on="Agent",
+                last_update="2026-12-01T00:00:00Z",
+            ),
+        )
+
+        def human_edit(client):
+            client.issues["owner/repo#1"].body += "Concurrent human edit\n"
+
+        self.client.get_issue_hook = human_edit
+        failed = self.run_maintain()
+        self.assertFalse(failed["ok"])
+        self.assertTrue(any(entry["kind"] == "concurrent_edit"
+                            for entry in failed["errors"]))
+        self.assertEqual(self.client.body_calls, [])
+        body = self.client.issues[issue.ref].body
+        self.assertIn("Concurrent human edit", body)
+        self.assertIn("**Status:** Done", body)
+        retry = self.run_maintain()
+        self.assertTrue(retry["ok"])
+        body = self.client.issues[issue.ref].body
+        self.assertIn("Concurrent human edit", body)
+        self.assertIn("**Status:** In progress", body)
+        self.assertEqual(body.count(HANDOVER_START), 1)
 
 
 class CliAndGithubTests(unittest.TestCase):
@@ -853,6 +1204,31 @@ class CliAndGithubTests(unittest.TestCase):
         except TrackWorkError as exc:
             return exc
         self.fail("expected TrackWorkError")
+
+    def test_gh_client_parses_item_and_field_value_timestamps(self):
+        item = GhClient._parse_item({
+            "id": "item-1", "updatedAt": "2026-12-31T10:00:00Z",
+            "isArchived": False,
+            "content": {
+                "__typename": "Issue", "id": "issue-1", "number": 1,
+                "title": "Issue", "url": "https://github.com/o/r/issues/1",
+                "state": "OPEN", "stateReason": None, "closed": False,
+                "closedAt": None, "repository": {"nameWithOwner": "o/r"},
+            },
+            "fieldValues": {"nodes": [
+                {"__typename": "ProjectV2ItemFieldSingleSelectValue",
+                 "name": "Review", "optionId": "opt",
+                 "updatedAt": "2026-12-31T09:00:00Z",
+                 "field": {"name": "Status"}},
+                {"__typename": "ProjectV2ItemFieldTextValue",
+                 "text": "Check", "updatedAt": "2026-12-31T08:00:00Z",
+                 "field": {"name": "Next action"}},
+            ]},
+        })
+        self.assertEqual(item.updated_at, "2026-12-31T10:00:00Z")
+        self.assertEqual(item.values["Status"], "Review")
+        self.assertEqual(item.field_updated_at["Status"], "2026-12-31T09:00:00Z")
+        self.assertEqual(item.field_updated_at["Next action"], "2026-12-31T08:00:00Z")
 
     def test_gh_client_pagination_ambiguity_and_org_fallback(self):
         page1 = {"data": {"user": {"projectsV2": {

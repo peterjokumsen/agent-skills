@@ -50,6 +50,31 @@ Rules:
 - When metadata matches the existing section, the prior `Last meaningful
   update` is retained and no issue write occurs. When metadata changes, only
   the section is replaced and the timestamp updates.
+- Maintenance also corrects stale lifecycle handovers (for example `Done`
+  left after a reopen, or a completed item still showing `In progress`) even
+  when the project Status was already changed by native automation. Failed
+  handover updates stay in errors and are retried on later runs.
+
+## Concurrent issue edits
+
+GitHub's supported issue update mutation (`updateIssue`) and REST issue update
+endpoint do not provide an atomic conditional precondition on the previous
+body or version. To avoid stale replacements:
+
+- Re-read the issue immediately before every body mutation.
+- Validate that its state, body and handover markers still match the planned
+  snapshot; malformed or conflicting content fails closed without writing.
+- Treat a changed body as a `concurrent_edit` conflict rather than merging
+  blindly; rerun so the next plan incorporates the human or agent edit.
+- Verify ambiguous write responses by read-back before reporting success.
+
+The read-before-write check narrows but cannot eliminate the residual race
+between the final read and the GitHub mutation. A dedicated agent-managed
+comment was considered as an alternative, but rejected because the handover
+contract requires searchable, inline GitHub Issue context for integrations
+without Projects access and duplicate comments would complicate idempotency;
+the marked body section plus explicit conflict errors keeps that contract
+while failing closed when concurrent edits are observed.
 
 ## ChatGPT usage
 
@@ -60,12 +85,36 @@ Status, Next action, Waiting on, related links and outstanding blockers current
 before handing work back, using the same `track-work` reconciliation that
 updates project fields.
 
+## Reconciliation authority
+
+Project fields and the matching issue handover fields (`Status`, `Next action`,
+`Waiting on`) are reconciled field-by-field:
+
+- Explicit plan values are authoritative for both stores.
+- A value present on only one side fills the missing side without clearing any
+  unrelated value.
+- When both sides differ, compare the project field/item update timestamp with
+  the handover `Last meaningful update`; the newer side wins. This promotes
+  newer issue-only handover metadata to the project and preserves newer
+  intentional project edits by updating the handover.
+- Equal or unknown timestamps with differing values fail closed with
+  `reconciliation_conflict` before any mutation for the item; supply an
+  explicit value to resolve it.
+- `Priority` and `Discussion` are project-only; `Related issues and PRs` and
+  `Outstanding findings or blockers` are issue-only. Unspecified values are
+  preserved.
+- Dry-runs and unchanged reconciliation perform no writes.
+
 ## Lifecycle states
 
 - Open issues are active tracking; Done is rejected.
 - Closed-completed issues must use Done and can be archived after the configured
   window once Done.
 - Closed-not-planned issues are distinguished from completed work: they are
-  not marked Done by maintenance and are not archived.
+  not marked Done by maintenance, are not archived, and any native-automation
+  Done status is corrected to a non-Done status.
 - Reopened or open items found archived or marked Done are restored to active
-  Backlog tracking; an existing Done handover section is updated in place.
+  Backlog tracking; stale handovers are corrected even when the project status
+  was already updated by native automation.
+- Archived completed items are still inspected by maintenance so stale or
+  previously failed handover updates remain discoverable and retryable.
