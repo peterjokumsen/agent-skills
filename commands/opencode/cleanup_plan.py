@@ -2485,6 +2485,9 @@ def _force_block(item, classification):
         and bool(files)
         and classification in ("safe_to_remove", "requires_review")
     )
+    discard_digest = None
+    if classification == "requires_review":
+        discard_digest = item["discard"].get("confirmation_digest")
     return {
         "eligible": eligible,
         "confirmation_digest": digest({
@@ -2492,10 +2495,7 @@ def _force_block(item, classification):
             "path": item["path"],
             "worktree_fingerprint": item["fingerprint"],
             "files": files,
-            "discard_digest": (
-                item["discard"].get("confirmation_digest")
-                if classification == "requires_review" else None
-            ),
+            "discard_digest": discard_digest,
         }) if eligible else None,
         "files": [record["path"] for record in files] if eligible else [],
         "consequence": (
@@ -3320,36 +3320,45 @@ def _normalize_discard_approvals(plan, confirm_discard):
     return normalized
 
 
+def _force_candidate_items(plan):
+    worktrees = plan.get("worktrees", {})
+    by_path = {}
+    for section in ("eligible", "excluded"):
+        for item in worktrees.get(section, []):
+            if item.get("force", {}).get("eligible"):
+                by_path[_real(item["path"])] = item
+    return by_path
+
+
+def _add_force_approval(normalized, by_path, raw_path, raw_digest):
+    if not isinstance(raw_path, str) or not isinstance(raw_digest, str):
+        raise EvidenceError("invalid force confirmation")
+    _validate_control_free(raw_path, "force path")
+    path = _real(raw_path)
+    if path in normalized:
+        raise EvidenceError("duplicate force confirmation path")
+    item = by_path.get(path)
+    if item is None:
+        raise EvidenceError(
+            "force confirmation does not match an unused worktree with reviewed files"
+        )
+    expected = item["force"]["confirmation_digest"]
+    if raw_digest != expected:
+        raise EvidenceError(
+            "force confirmation digest does not match exact reviewed differences"
+        )
+    normalized[path] = raw_digest
+
+
 def _normalize_force_approvals(plan, confirm_force):
     if confirm_force is None:
         return {}
     if not isinstance(confirm_force, dict):
         raise EvidenceError("force confirmation must map paths to digests")
-    by_path = {}
-    worktrees = plan.get("worktrees", {})
-    for section in ("eligible", "excluded"):
-        for item in worktrees.get(section, []):
-            if item.get("force", {}).get("eligible"):
-                by_path[_real(item["path"])] = item
+    by_path = _force_candidate_items(plan)
     normalized = {}
     for raw_path, raw_digest in confirm_force.items():
-        if not isinstance(raw_path, str) or not isinstance(raw_digest, str):
-            raise EvidenceError("invalid force confirmation")
-        _validate_control_free(raw_path, "force path")
-        path = _real(raw_path)
-        if path in normalized:
-            raise EvidenceError("duplicate force confirmation path")
-        item = by_path.get(path)
-        if item is None:
-            raise EvidenceError(
-                "force confirmation does not match an unused worktree with reviewed files"
-            )
-        expected = item["force"]["confirmation_digest"]
-        if raw_digest != expected:
-            raise EvidenceError(
-                "force confirmation digest does not match exact reviewed differences"
-            )
-        normalized[path] = raw_digest
+        _add_force_approval(normalized, by_path, raw_path, raw_digest)
     return normalized
 
 
