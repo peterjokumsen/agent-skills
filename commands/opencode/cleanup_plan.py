@@ -20,12 +20,17 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SCHEMA_VERSION = 1
 SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 GITHUB_SCP_RE = re.compile(r"^(?:[^@/]+@)?([^:/]+):(.+)$")
+REF_HEADS = "refs/heads/"
+REF_REMOTES = "refs/remotes/"
+SAFE_FILENAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+SAFE_FILENAME_INDEX = {char: index for index, char in enumerate(SAFE_FILENAME_CHARS)}
 
 IN_PROGRESS_MARKERS = {
     "rebase-merge": "rebase",
@@ -112,11 +117,21 @@ def digest(value):
 
 
 def _run_git(repo, *args, timeout=30, input_text=None):
+    repo_path = os.path.realpath(os.fspath(repo))
+    if not os.path.isdir(repo_path):
+        raise EvidenceError("repository path is not an accessible directory")
+    for arg in args:
+        if (
+            not isinstance(arg, str) or not arg
+            or any(control in arg for control in ("\0", "\n", "\r"))
+        ):
+            raise EvidenceError("invalid git argument")
     env = os.environ.copy()
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("LC_ALL", "C")
     return subprocess.run(
-        ["git", "-C", str(repo), *args],
+        ["git", *args],
+        cwd=repo_path,
         input=input_text,
         capture_output=True,
         text=True,
@@ -140,6 +155,74 @@ def _real(path):
     return os.path.realpath(os.path.abspath(str(path)))
 
 
+def _allowed_roots():
+    return [
+        Path(os.getcwd()).resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    ]
+
+
+def _confined_existing_path(raw_path, roots, expect_directory=False):
+    if (
+        not isinstance(raw_path, str) or not raw_path
+        or any(control in raw_path for control in ("\0", "\n", "\r"))
+    ):
+        raise EvidenceError("invalid file path")
+    resolved = Path(raw_path).expanduser().resolve(strict=True)
+    if expect_directory:
+        if not resolved.is_dir():
+            raise EvidenceError("path is not a directory")
+    elif not resolved.is_file():
+        raise EvidenceError("path is not a regular file")
+    for root in roots:
+        try:
+            relative = resolved.relative_to(root)
+        except ValueError:
+            continue
+        current = root
+        for part in relative.parts:
+            if part in ("", ".", "..") or "/" in part or "\\" in part:
+                raise EvidenceError("invalid path component")
+            match = None
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if entry.name == part:
+                            match = entry.path
+                            break
+            except OSError as exc:
+                raise EvidenceError("unable to inspect path") from exc
+            if match is None:
+                raise EvidenceError("path does not exist inside allowed root")
+            current = Path(match)
+        if current.resolve() == resolved:
+            return current
+    raise EvidenceError("path escapes allowed working and temporary directories")
+
+
+def _confined_output_file(raw_path, roots):
+    if (
+        not isinstance(raw_path, str) or not raw_path
+        or any(control in raw_path for control in ("\0", "\n", "\r"))
+    ):
+        raise EvidenceError("invalid output path")
+    target = Path(raw_path).expanduser()
+    name = target.name
+    if not name or name in (".", "..") or any(
+        char not in SAFE_FILENAME_INDEX for char in name
+    ):
+        raise EvidenceError("invalid output filename")
+    parent = _confined_existing_path(str(target.parent or "."), roots,
+                                     expect_directory=True)
+    safe_name = "".join(
+        SAFE_FILENAME_CHARS[SAFE_FILENAME_INDEX[char]] for char in name
+    )
+    confined = parent / safe_name
+    if confined.is_symlink() or (confined.exists() and not confined.is_file()):
+        raise EvidenceError("output path must be a regular file")
+    return confined
+
+
 def _parse_remote_heads(output):
     heads = {}
     for line in output.splitlines():
@@ -149,9 +232,9 @@ def _parse_remote_heads(output):
             raise EvidenceError("malformed ls-remote output")
         sha, ref = line.split("\t", 1)
         sha = full_sha(sha)
-        if not sha or not ref.startswith("refs/heads/"):
+        if not sha or not ref.startswith(REF_HEADS):
             raise EvidenceError("malformed ls-remote ref")
-        branch = ref[len("refs/heads/"):]
+        branch = ref[len(REF_HEADS):]
         if not branch or branch in heads:
             raise EvidenceError("duplicate or empty remote branch")
         heads[branch] = sha
@@ -159,6 +242,12 @@ def _parse_remote_heads(output):
 
 
 def collect_remote_heads(repo, remote):
+    if not isinstance(remote, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", remote):
+        return {
+            "status": "stale",
+            "reason": "invalid remote name",
+            "heads": {},
+        }
     try:
         result = _run_git(repo, "ls-remote", "--heads", remote, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -288,7 +377,7 @@ def _collect_worktree_state(path):
     try:
         head = _git_ok(path, "rev-parse", "--verify", "HEAD").strip()
         git_dir = _git_ok(path, "rev-parse", "--absolute-git-dir").strip()
-    except (OSError, subprocess.SubprocessError, EvidenceError):
+    except (OSError, subprocess.SubprocessError):
         return state
     state["accessible"] = True
     state["head"] = full_sha(head) or head
@@ -307,7 +396,7 @@ def _collect_worktree_state(path):
             state["status_ok"] = True
         else:
             state["status_error"] = (result.stderr or result.stdout).strip()
-    except (OSError, subprocess.SubprocessError, EvidenceError) as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         state["status_error"] = str(exc)
     try:
         result = _run_git(path, "submodule", "status", "--recursive")
@@ -358,8 +447,8 @@ def collect_local_git(repo_path):
             "prunable_reason": raw.get("prunable_reason"),
             "head": full_sha(raw.get("head")) or raw.get("head"),
         }
-        if raw.get("branch_ref", "").startswith("refs/heads/"):
-            entry["branch"] = raw["branch_ref"][len("refs/heads/"):]
+        if raw.get("branch_ref", "").startswith(REF_HEADS):
+            entry["branch"] = raw["branch_ref"][len(REF_HEADS):]
         if path and os.path.isdir(path) and not entry["bare"]:
             state = _collect_worktree_state(path)
         else:
@@ -406,7 +495,7 @@ def collect_local_git(repo_path):
     branch_output = _git_ok(
         repo_path, "for-each-ref",
         "--format=%(refname:short)\t%(objectname)\t%(upstream)\t%(upstream:remotename)\t%(upstream:remoteref)\t%(upstream:track)",
-        "refs/heads/",
+        REF_HEADS,
     )
     for line in branch_output.splitlines():
         if not line.strip():
@@ -418,13 +507,13 @@ def collect_local_git(repo_path):
         if not name:
             continue
         upstream_ref_short = upstream_ref
-        if upstream_ref_short.startswith("refs/heads/"):
-            upstream_ref_short = upstream_ref_short[len("refs/heads/"):]
-        elif upstream_ref_short.startswith("refs/remotes/") and upstream_ref_short.count("/") >= 3:
+        if upstream_ref_short.startswith(REF_HEADS):
+            upstream_ref_short = upstream_ref_short[len(REF_HEADS):]
+        elif upstream_ref_short.startswith(REF_REMOTES) and upstream_ref_short.count("/") >= 3:
             upstream_ref_short = upstream_ref_short.split("/", 3)[3]
         upstream_name = None
-        if upstream.startswith("refs/remotes/"):
-            parts = upstream[len("refs/remotes/"):].split("/", 1)
+        if upstream.startswith(REF_REMOTES):
+            parts = upstream[len(REF_REMOTES):].split("/", 1)
             if len(parts) == 2:
                 if not upstream_remote:
                     upstream_remote = parts[0]
@@ -441,6 +530,9 @@ def collect_local_git(repo_path):
 
     remotes = {}
     for remote in [line.strip() for line in _git_ok(repo_path, "remote").splitlines() if line.strip()]:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", remote):
+            remotes[remote] = {"name": remote, "url": None, "url_error": "invalid remote name"}
+            continue
         try:
             url = _git_ok(repo_path, "remote", "get-url", remote).strip()
         except EvidenceError as exc:
@@ -993,7 +1085,7 @@ def _analyze_published(branch, evidence, branch_pr, ancestry):
             details["checked"].append({
                 "remote": name,
                 "repository": remote.get("repository"),
-                "ref": "refs/heads/" + ref_name,
+                "ref": REF_HEADS + ref_name,
                 "remote_tip": remote_tip,
             })
             if not remote_tip:
@@ -1004,7 +1096,7 @@ def _analyze_published(branch, evidence, branch_pr, ancestry):
                     "kind": "published",
                     "remote": name,
                     "repository": remote.get("repository"),
-                    "ref": "refs/heads/" + ref_name,
+                    "ref": REF_HEADS + ref_name,
                     "remote_tip": remote_tip,
                     "local_tip": local_tip,
                     "exact_tip_match": remote_tip == local_tip,
@@ -1074,12 +1166,12 @@ def _analyze_published(branch, evidence, branch_pr, ancestry):
                 "details": details,
                 "unpushed": possible_unpushed,
             }
-        proof = sorted(
+        proof = min(
             unique_candidates.values(),
             key=lambda item: (
                 item["repository"] or "", item["ref"], item["remote"], item["remote_tip"],
             ),
-        )[0]
+        )
         return {"proof": proof, "reasons": [], "details": details, "unpushed": False}
 
     if possible_unpushed or (not saw_remote_branch and not branch.get("upstream_gone")):
@@ -1209,7 +1301,6 @@ def evaluate(evidence, ancestry):
     integration = evidence["integration"]
     repository_identity = evidence["repository"]["identity"]
 
-    branch_context = {}
     published_cache = {}
     merged_cache = {}
 
@@ -1639,8 +1730,10 @@ def format_plan(plan):
     if plan["evidence"].get("global_block_reasons"):
         lines.append("Global blockers: %s" % ", ".join(plan["evidence"]["global_block_reasons"]))
 
-    lines.append("")
-    lines.append("Worktree removal plan (independent of branch deletion):")
+    lines.extend([
+        "",
+        "Worktree removal plan (independent of branch deletion):",
+    ])
     if not plan["worktrees"]["eligible"]:
         lines.append("  Eligible: none")
     else:
@@ -1673,8 +1766,10 @@ def format_plan(plan):
                 )
             )
 
-    lines.append("")
-    lines.append("Local branch cleanup plan (independent of worktree removal):")
+    lines.extend([
+        "",
+        "Local branch cleanup plan (independent of worktree removal):",
+    ])
     if not plan["branches"]["eligible"]:
         lines.append("  Eligible: none")
     else:
@@ -1703,8 +1798,10 @@ def format_plan(plan):
             )
 
     prune = plan.get("prune", {})
-    lines.append("")
-    lines.append("Prune scope (metadata / remote-tracking refs):")
+    lines.extend([
+        "",
+        "Prune scope (metadata / remote-tracking refs):",
+    ])
     metadata = prune.get("worktree_metadata", [])
     refs = prune.get("remote_tracking_refs", [])
     if not metadata and not refs:
@@ -1714,12 +1811,14 @@ def format_plan(plan):
     for entry in refs:
         lines.append("  remote-tracking ref: %s" % canonical_json(entry))
 
-    lines.append("")
-    lines.append("Plan digest: %s" % plan["plan_digest"])
-    lines.append("Confirm unused worktrees: %s" % canonical_json(
-        plan["confirmations_required"]["unused_worktrees"]
-    ))
-    lines.append("No mutation was performed. Explicit confirmation of this exact plan is required.")
+    lines.extend([
+        "",
+        "Plan digest: %s" % plan["plan_digest"],
+        "Confirm unused worktrees: %s" % canonical_json(
+            plan["confirmations_required"]["unused_worktrees"]
+        ),
+        "No mutation was performed. Explicit confirmation of this exact plan is required.",
+    ])
     return "\n".join(lines)
 
 
@@ -1793,7 +1892,7 @@ def apply_plan(plan, *, confirm_plan, confirm_unused, repo_path, external_loader
             continue
         try:
             fresh = fresh_plan()
-        except (EvidenceError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             actions.append({
                 "kind": "worktree", "path": path, "status": "skipped",
                 "reason": "evidence-unavailable", "details": {"error": str(exc)},
@@ -1825,7 +1924,7 @@ def apply_plan(plan, *, confirm_plan, confirm_unused, repo_path, external_loader
                 "details": {"reasons": skipped_reasons},
             })
             continue
-        result = executor.remove_worktree(approved["path"])
+        result = executor.remove_worktree(fresh_item["path"])
         if result.returncode == 0:
             actions.append({
                 "kind": "worktree", "path": path, "status": "removed",
@@ -1846,7 +1945,7 @@ def apply_plan(plan, *, confirm_plan, confirm_unused, repo_path, external_loader
             continue
         try:
             fresh = fresh_plan()
-        except (EvidenceError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             actions.append({
                 "kind": "branch", "branch": branch, "status": "skipped",
                 "reason": "evidence-unavailable", "details": {"error": str(exc)},
@@ -1887,7 +1986,7 @@ def apply_plan(plan, *, confirm_plan, confirm_unused, repo_path, external_loader
                 "details": {"reasons": skipped_reasons},
             })
             continue
-        result = executor.delete_branch(branch)
+        result = executor.delete_branch(fresh_item["branch"])
         if result.returncode == 0:
             actions.append({
                 "kind": "branch", "branch": branch, "status": "deleted",
@@ -1954,7 +2053,7 @@ EVIDENCE_SCHEMA = {
         "status": "available | stale | unavailable",
         "verified": True,
         "stale": False,
-        "repository": "verified owner/repo",
+        "repository": "verified GitHub owner/repo",
     },
     "prs": [{
         "number": 123,
@@ -1974,11 +2073,11 @@ EVIDENCE_SCHEMA = {
         "status": "available | stale | unavailable",
         "verified": True,
         "stale": False,
-        "repository": "verified owner/repo",
+        "repository": "verified GitHub owner/repo",
     },
     "stacks": [{
         "id": "stack identifier",
-        "repository": "verified owner/repo",
+        "repository": "verified GitHub owner/repo",
         "active": True,
         "verified": True,
         "stale": False,
@@ -1993,11 +2092,56 @@ EVIDENCE_SCHEMA = {
 }
 
 
-def _load_json_file(path):
+def _load_json_file(path, allowed_roots):
     if path == "-":
         return json.load(sys.stdin)
-    with open(path, "r", encoding="utf-8") as handle:
+    confined = _confined_existing_path(path, allowed_roots)
+    with confined.open("r", encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def _plan_command(args, allowed_roots):
+    external = _load_json_file(args.external_evidence, allowed_roots)
+    plan = plan_repository(args.repo, external, args.protected_branch)
+    if args.output:
+        output = _confined_output_file(args.output, allowed_roots)
+        output.write_text(
+            json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    if args.format == "json":
+        print(json.dumps(plan, indent=2, sort_keys=True))
+    else:
+        print(format_plan(plan))
+    return 0
+
+
+def _apply_command(args, allowed_roots):
+    plan = _load_json_file(args.plan, allowed_roots)
+    if not isinstance(plan, dict):
+        raise EvidenceError("invalid plan file")
+    planned_root = plan.get("repository", {}).get("root")
+    if not planned_root and not args.repo:
+        raise EvidenceError("plan has no repository root; pass --repo")
+    selected_repo = args.repo or planned_root
+
+    def external_loader():
+        return _load_json_file(args.external_evidence, allowed_roots)
+
+    result = apply_plan(
+        plan,
+        confirm_plan=args.confirm_plan,
+        confirm_unused=args.confirm_unused,
+        repo_path=selected_repo,
+        external_loader=external_loader,
+        protected_branches=args.protected_branch,
+        only_worktree=args.only_worktree or None,
+        only_branch=args.only_branch or None,
+    )
+    if args.format == "json":
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(format_apply_result(result))
+    return 0
 
 
 def main(argv=None):
@@ -2028,6 +2172,7 @@ def main(argv=None):
     schema_cmd.add_argument("--format", choices=("json", "text"), default="json")
 
     args = parser.parse_args(argv)
+    allowed_roots = _allowed_roots()
     try:
         if args.command == "evidence-schema":
             if args.format == "json":
@@ -2036,47 +2181,9 @@ def main(argv=None):
                 print(canonical_json(EVIDENCE_SCHEMA))
             return 0
         if args.command == "plan":
-            external = _load_json_file(args.external_evidence)
-            plan = plan_repository(args.repo, external, args.protected_branch)
-            if args.output:
-                Path(args.output).write_text(
-                    json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-                )
-            if args.format == "json":
-                print(json.dumps(plan, indent=2, sort_keys=True))
-            else:
-                print(format_plan(plan))
-            return 0
-        plan = _load_json_file(args.plan)
-        if not isinstance(plan, dict):
-            raise EvidenceError("invalid plan file")
-        planned_root = plan.get("repository", {}).get("root")
-        if not planned_root and not args.repo:
-            raise EvidenceError("plan has no repository root; pass --repo")
-        selected_repo = args.repo or planned_root
-
-        def external_loader():
-            return _load_json_file(args.external_evidence)
-
-        result = apply_plan(
-            plan,
-            confirm_plan=args.confirm_plan,
-            confirm_unused=args.confirm_unused,
-            repo_path=selected_repo,
-            external_loader=external_loader,
-            protected_branches=args.protected_branch,
-            only_worktree=args.only_worktree or None,
-            only_branch=args.only_branch or None,
-        )
-        if args.format == "json":
-            print(json.dumps(result, indent=2, sort_keys=True))
-        else:
-            print(format_apply_result(result))
-        return 0
-    except (
-        EvidenceError, OSError, ValueError, json.JSONDecodeError,
-        subprocess.SubprocessError,
-    ) as exc:
+            return _plan_command(args, allowed_roots)
+        return _apply_command(args, allowed_roots)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print("cleanup_plan: %s" % exc, file=sys.stderr)
         return 2
 

@@ -806,6 +806,51 @@ class CleanupPlannerTests(unittest.TestCase):
         self.assertEqual(result["actions"][0]["status"], "removed")
         self.assertFalse(path.exists())
 
+    def test_cli_confines_evidence_plan_and_output_paths(self):
+        evidence_file = self.f.base / "evidence.json"
+        evidence_file.write_text(json.dumps(self.f.external()), encoding="utf-8")
+
+        escape_link = self.f.base / "escape.json"
+        escape_link.symlink_to("/etc/hosts")
+        result = subprocess.run(
+            [
+                "python3", str(PLANNER_PATH), "plan",
+                "--repo", str(self.f.work),
+                "--external-evidence", str(escape_link),
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("escapes allowed", result.stderr)
+
+        outside_output = "/etc/cleanup-plan-should-not-exist.json"
+        result = subprocess.run(
+            [
+                "python3", str(PLANNER_PATH), "plan",
+                "--repo", str(self.f.work),
+                "--external-evidence", str(evidence_file),
+                "--output", outside_output,
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("escapes allowed", result.stderr)
+        self.assertFalse(Path(outside_output).exists())
+
+        output_link = self.f.base / "plan-link.json"
+        output_link.symlink_to("/etc/hosts")
+        result = subprocess.run(
+            [
+                "python3", str(PLANNER_PATH), "plan",
+                "--repo", str(self.f.work),
+                "--external-evidence", str(evidence_file),
+                "--output", str(output_link),
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("regular file", result.stderr)
+
     def test_cli_rejects_missing_confirmation_without_mutation(self):
         path, _ = self.f.add_clean_pushed_worktree("feature")
         evidence_file = self.f.base / "evidence.json"
