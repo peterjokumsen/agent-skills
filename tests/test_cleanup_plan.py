@@ -1409,6 +1409,190 @@ class CleanupLocalFilesTests(unittest.TestCase):
         self.assertEqual(action["reason"], "candidate-changed")
         self.assertTrue(path.exists())
 
+    def test_unique_staged_content_blocks_cleanup_when_working_copy_matches_main(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("README.md", "staged unique content\n", path)
+        self.f.git("add", "README.md", cwd=path)
+        self.f.write("README.md", "initial\n", path)
+        status = self.f.git("status", "--porcelain", cwd=path)
+        self.assertIn("MM README.md", status)
+
+        plan = self.plan()
+        item = find_worktree(plan, path, "excluded")
+        self.assertEqual(item["classification"], "requires_review")
+        record = next(
+            record for record in item["local_files"]["files"]
+            if record["path"] == "README.md"
+        )
+        self.assertEqual(record["category"], "modified")
+        self.assertEqual(
+            record["reason"], "staged-content-differs-from-main-worktree"
+        )
+        self.assertIn("staged", record)
+        self.assertIn("staged-changes", item["reasons"])
+        result = self.apply(plan)
+        self.assertFalse(
+            any(
+                action.get("path") == os.path.realpath(str(path))
+                and action["status"] == "removed"
+                for action in result["actions"]
+            )
+        )
+        self.assertTrue(path.exists())
+        self.assertEqual(
+            (path / "README.md").read_text(encoding="utf-8"), "initial\n"
+        )
+
+    def test_configured_generated_artifact_cannot_discard_tracked_modification(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("README.md", "tracked unique modification\n", path)
+        external = self.f.external(generated_artifacts=["README.md"])
+        plan = self.plan(external)
+        item = find_worktree(plan, path, "excluded")
+        self.assertEqual(item["classification"], "requires_review")
+        record = next(
+            record for record in item["local_files"]["files"]
+            if record["path"] == "README.md"
+        )
+        self.assertEqual(record["category"], "modified")
+        self.assertEqual(record["reason"], "differs-from-main-worktree")
+        self.assertNotEqual(record["reason"], "configured-generated-artifact")
+
+    def test_symlink_target_change_invalidates_discard_fingerprint(self):
+        self.ignore_and_push("ignored/")
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        target_a = self.f.write("target-a.txt", "a\n", self.f.base)
+        target_b = self.f.write("target-b.txt", "b\n", self.f.base)
+        (path / "link.txt").symlink_to(target_a)
+        (path / "ignored").mkdir()
+        (path / "ignored/link.txt").symlink_to(target_a)
+        plan = self.plan()
+        item = find_worktree(plan, path, "excluded")
+        old_fingerprints = {
+            record["path"]: record["fingerprint"]
+            for record in item["local_files"]["files"]
+        }
+        discard_digest = item["discard"]["confirmation_digest"]
+        self.assertNotIn(str(target_a), json.dumps(plan))
+
+        for link in (path / "link.txt", path / "ignored/link.txt"):
+            link.unlink()
+            link.symlink_to(target_b)
+        replan = self.plan()
+        replanned_item = find_worktree(replan, path, "excluded")
+        new_fingerprints = {
+            record["path"]: record["fingerprint"]
+            for record in replanned_item["local_files"]["files"]
+        }
+        for relative in ("link.txt", "ignored/link.txt"):
+            self.assertNotEqual(
+                old_fingerprints[relative], new_fingerprints[relative]
+            )
+        result = self.apply(
+            plan,
+            confirm_unused=[str(path)],
+            confirm_discard={
+                os.path.realpath(str(path)): discard_digest
+            },
+        )
+        action = next(
+            action for action in result["actions"]
+            if action.get("path") == os.path.realpath(str(path))
+        )
+        self.assertEqual(action["status"], "skipped")
+        self.assertEqual(action["reason"], "candidate-changed")
+        self.assertTrue(path.exists())
+
+    def test_only_branch_and_only_worktree_selection_are_independent(self):
+        path, _ = self.f.add_clean_pushed_worktree("worktree-only")
+        main_tip = self.f.branch_tip("main")
+        self.f.git("branch", "branch-only", main_tip, cwd=self.f.work)
+        self.f.git("branch", "branch-other", main_tip, cwd=self.f.work)
+        plan = self.plan()
+        self.assertIsNotNone(find_worktree(plan, path, "eligible"))
+        self.assertIsNotNone(find_branch(plan, "branch-only", "eligible"))
+
+        only_branch_result = cleanup.apply_plan(
+            plan,
+            confirm_plan=plan["plan_digest"],
+            confirm_unused=[str(path)],
+            repo_path=self.f.work,
+            external_loader=lambda: self.f.external(),
+            only_branch=["branch-only"],
+        )
+        self.assertEqual(
+            [action["kind"] for action in only_branch_result["actions"]],
+            ["branch"],
+        )
+        self.assertEqual(only_branch_result["actions"][0]["branch"], "branch-only")
+        self.assertTrue(path.exists())
+        self.assertNotIn(
+            "branch-only", self.f.git("branch", "--list", cwd=self.f.work)
+        )
+        self.assertIn(
+            "branch-other", self.f.git("branch", "--list", cwd=self.f.work)
+        )
+
+        worktree_result = cleanup.apply_plan(
+            plan,
+            confirm_plan=plan["plan_digest"],
+            confirm_unused=[str(path)],
+            repo_path=self.f.work,
+            external_loader=lambda: self.f.external(),
+            only_worktree=[str(path)],
+        )
+        self.assertEqual(
+            [action["kind"] for action in worktree_result["actions"]],
+            ["worktree"],
+        )
+        self.assertFalse(path.exists())
+        self.assertIn(
+            "branch-other", self.f.git("branch", "--list", cwd=self.f.work)
+        )
+
+    def test_force_retry_refreshes_external_session_evidence(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("README.md", "main version\n", self.f.work)
+        self.f.commit("main version", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+        self.f.write("README.md", "main version\n", path)
+        plan = self.plan()
+        calls = {"count": 0}
+
+        def loader():
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return self.f.external()
+            return self.f.external(in_use_worktrees=[str(path)])
+
+        result = self.apply(plan, loader)
+        action = next(
+            action for action in result["actions"]
+            if action.get("path") == os.path.realpath(str(path))
+        )
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual(action["status"], "skipped")
+        self.assertEqual(action["reason"], "candidate-changed")
+        self.assertIn("active-session", action["details"]["reasons"])
+        self.assertTrue(path.exists())
+
+    def test_force_retry_rejects_reused_external_evidence(self):
+        path, _ = self.f.add_clean_pushed_worktree("feature")
+        self.f.write("README.md", "main version\n", self.f.work)
+        self.f.commit("main version", self.f.work)
+        self.f.git("push", "-q", "origin", "main", cwd=self.f.work)
+        self.f.write("README.md", "main version\n", path)
+        plan = self.plan()
+        static_external = self.f.external()
+        result = self.apply(plan, lambda: static_external)
+        action = next(
+            action for action in result["actions"]
+            if action.get("path") == os.path.realpath(str(path))
+        )
+        self.assertEqual(action["status"], "skipped")
+        self.assertEqual(action["reason"], "stale-evidence-reused")
+        self.assertTrue(path.exists())
+
     def test_configured_generated_artifacts_are_exact_and_optional(self):
         self.ignore_and_push("generated/")
         path, _ = self.f.add_clean_pushed_worktree("feature")
@@ -1568,8 +1752,9 @@ class CleanupLocalFilesTests(unittest.TestCase):
         self.assertNotIn("second", self.f.git("branch", "--list", cwd=self.f.work))
 
     def test_cli_discard_confirmation_round_trip_and_validation(self):
+        self.ignore_and_push("ignored/")
         path, _ = self.f.add_clean_pushed_worktree("feature")
-        self.f.write("unique.txt", "unique\n", path)
+        self.f.write("ignored/unique.txt", "unique\n", path)
         evidence_file = self.f.base / "evidence.json"
         plan_file = self.f.base / "plan.json"
         evidence_file.write_text(json.dumps(self.f.external()), encoding="utf-8")
@@ -1847,6 +2032,26 @@ class CleanupHelperTests(unittest.TestCase):
         ):
             with self.subTest(rel_path=rel_path, info=info):
                 self.assertFalse(cleanup._is_python_bytecode_cache(rel_path, info))
+
+        oid = "a" * 40
+        self.assertEqual(
+            cleanup._parse_index_token("100644 %s 0\tfile.txt" % oid),
+            ("100644", oid, "0", "file.txt"),
+        )
+        for token in (
+            "bad",
+            "100644 short 0\tfile.txt",
+            "badmode %s 0\tfile.txt" % oid,
+        ):
+            with self.subTest(token=token):
+                self.assertIsNone(cleanup._parse_index_token(token))
+        self.assertEqual(
+            cleanup._parse_index_entries(
+                "100644 %s 0\tfile.txt\0" % oid, "file.txt"
+            ),
+            [("100644", oid, "0")],
+        )
+        self.assertIsNone(cleanup._parse_index_entries("bad\0", "file.txt"))
 
         paths, valid = cleanup._generated_artifacts_evidence(
             {"generated_artifacts": ["generated/out.js"]}

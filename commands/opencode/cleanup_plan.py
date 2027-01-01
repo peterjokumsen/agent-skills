@@ -239,7 +239,7 @@ def _validate_worktree_path_operand(path):
     return path
 
 
-def _run_git(repo, *args, timeout=30):
+def _run_git(repo, *args, timeout=30, text=True, literal_pathspecs=False):
     repo_path = os.path.realpath(os.fspath(repo))
     if not os.path.isdir(repo_path):
         raise EvidenceError("repository path is not an accessible directory")
@@ -248,11 +248,13 @@ def _run_git(repo, *args, timeout=30):
     env = os.environ.copy()
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("LC_ALL", "C")
+    if literal_pathspecs:
+        env["GIT_LITERAL_PATHSPECS"] = "1"
     return subprocess.run(
         ["git", *args],
         cwd=repo_path,
         capture_output=True,
-        text=True,
+        text=text,
         timeout=timeout,
         env=env,
     )
@@ -624,11 +626,22 @@ def _inspect_relative_entry(root, rel_path):
                 return {"kind": "missing"}
             return {"kind": "inaccessible"}
         if stat.S_ISLNK(info.st_mode):
-            return {"kind": "symlink"}
+            try:
+                target = os.readlink(name, dir_fd=parent_fd)
+            except OSError:
+                return {"kind": "inaccessible"}
+            return {
+                "kind": "symlink",
+                "link_digest": hashlib.sha256(os.fsencode(target)).hexdigest(),
+                "mode": stat.S_IFMT(info.st_mode),
+            }
         if stat.S_ISDIR(info.st_mode):
             return {"kind": "directory"}
         if not stat.S_ISREG(info.st_mode):
-            return {"kind": "special"}
+            return {
+                "kind": "special",
+                "mode": stat.S_IFMT(info.st_mode),
+            }
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
             descriptor = os.open(name, flags, dir_fd=parent_fd)
@@ -693,9 +706,7 @@ def _scan_directory_fd(descriptor, rel_prefix, candidates, unknown):
         except OSError:
             _mark_unknown(unknown, rel_path, "entry-inaccessible", "ignored")
             continue
-        if stat.S_ISLNK(info.st_mode):
-            _mark_unknown(unknown, rel_path, "symlink-not-followed", "ignored")
-        elif stat.S_ISDIR(info.st_mode):
+        if stat.S_ISDIR(info.st_mode):
             try:
                 child = os.open(name, _directory_flags(), dir_fd=descriptor)
             except OSError:
@@ -705,10 +716,8 @@ def _scan_directory_fd(descriptor, rel_prefix, candidates, unknown):
                 _scan_directory_fd(child, rel_path, candidates, unknown)
             finally:
                 os.close(child)
-        elif stat.S_ISREG(info.st_mode):
-            candidates.setdefault(rel_path, set()).add("ignored")
         else:
-            _mark_unknown(unknown, rel_path, "special-file-not-inspected", "ignored")
+            candidates.setdefault(rel_path, set()).add("ignored")
 
 
 def _add_source_path(root, source, raw_path, candidates, unknown):
@@ -723,7 +732,7 @@ def _add_source_path(root, source, raw_path, candidates, unknown):
         if entry["kind"] == "directory":
             _scan_ignored_directory(root, rel_path, candidates, unknown)
             return
-        if entry["kind"] == "regular":
+        if entry["kind"] in ("regular", "symlink", "special"):
             candidates.setdefault(rel_path, set()).add(source)
             return
         if entry["kind"] == "missing":
@@ -790,11 +799,115 @@ def _same_regular_file(local, main):
     )
 
 
-def _classify_regular_local(rel_path, local, main_path, generated):
-    if rel_path in generated:
-        return "disposable_generated", "configured-generated-artifact", None
-    if _is_python_bytecode_cache(rel_path, local):
-        return "disposable_generated", "python-bytecode-cache", None
+def _parse_index_token(token):
+    if "\t" not in token:
+        return None
+    meta, path = token.split("\t", 1)
+    fields = meta.split()
+    if len(fields) != 3:
+        return None
+    mode, oid, stage = fields
+    if (
+        not re.fullmatch(r"[0-7]{6}", mode)
+        or not is_full_sha(oid)
+        or stage not in ("0", "1", "2", "3")
+    ):
+        return None
+    return mode, oid, stage, path
+
+
+def _parse_index_entries(output, rel_path):
+    entries = []
+    for token in output.split("\0"):
+        if not token:
+            continue
+        parsed = _parse_index_token(token)
+        if parsed is None:
+            return None
+        mode, oid, stage, path = parsed
+        if path == rel_path:
+            entries.append((mode, oid, stage))
+    return entries
+
+
+def _read_index_blob(repo_path, oid):
+    try:
+        blob = _run_git(repo_path, "cat-file", "blob", oid, text=False)
+    except (OSError, subprocess.SubprocessError, EvidenceError):
+        return None
+    if blob.returncode != 0:
+        return None
+    content = blob.stdout
+    if not isinstance(content, bytes):
+        content = content.encode("utf-8")
+    return content
+
+
+def _inspect_index_entry(repo_path, rel_path):
+    try:
+        result = _run_git(
+            repo_path, "ls-files", "--stage", "-z", "--", rel_path,
+            literal_pathspecs=True,
+        )
+    except (OSError, subprocess.SubprocessError, EvidenceError):
+        return {"kind": "unavailable"}
+    if result.returncode != 0:
+        return {"kind": "unavailable"}
+    entries = _parse_index_entries(result.stdout, rel_path)
+    if entries is None:
+        return {"kind": "unavailable"}
+    if not entries:
+        return {"kind": "missing"}
+    if len(entries) > 1 or entries[0][2] != "0":
+        return {"kind": "conflicted"}
+    mode, oid, _stage = entries[0]
+    if mode not in ("100644", "100755"):
+        return {"kind": "special", "mode": mode, "oid": oid}
+    content = _read_index_blob(repo_path, oid)
+    if content is None:
+        return {"kind": "unavailable"}
+    return {
+        "kind": "regular",
+        "mode": mode,
+        "oid": oid,
+        "executable": mode == "100755",
+        "digest": hashlib.sha256(content).hexdigest(),
+        "size": len(content),
+        "prefix": content[:64],
+    }
+
+
+def _classify_staged_local(repo_path, main_path, rel_path, sources):
+    if not sources.intersection({"staged", "conflicted"}):
+        return None, None, None
+    index = _inspect_index_entry(repo_path, rel_path)
+    if index["kind"] == "missing":
+        return "deleted", "staged-deletion", index
+    if index["kind"] == "conflicted":
+        return "unknown", "conflicted-index-entry", index
+    if index["kind"] != "regular":
+        return "unknown", "staged-entry-%s" % index["kind"], index
+    if main_path is None:
+        return "unknown", "main-worktree-unavailable", index
+    main = _inspect_relative_entry(main_path, rel_path)
+    if main["kind"] == "missing":
+        return "unique", "staged-content-absent-in-main-worktree", index
+    if main["kind"] != "regular":
+        return "unknown", "main-copy-%s" % main["kind"], index
+    if not _same_regular_file(index, main):
+        return "modified", "staged-content-differs-from-main-worktree", index
+    return None, None, index
+
+
+def _classify_regular_local(rel_path, local, main_path, generated, sources):
+    untracked_or_ignored = (
+        bool(sources) and sources.issubset({"untracked", "ignored"})
+    )
+    if untracked_or_ignored:
+        if rel_path in generated:
+            return "disposable_generated", "configured-generated-artifact", None
+        if _is_python_bytecode_cache(rel_path, local):
+            return "disposable_generated", "python-bytecode-cache", None
     if main_path is None:
         return "unknown", "main-worktree-unavailable", None
     main = _inspect_relative_entry(main_path, rel_path)
@@ -807,12 +920,39 @@ def _classify_regular_local(rel_path, local, main_path, generated):
     return "modified", "differs-from-main-worktree", main
 
 
-def _classify_local_file(worktree_path, main_path, rel_path, sources, generated):
-    local = _inspect_relative_entry(worktree_path, rel_path)
+def _local_file_fingerprint(record, local, main, staged):
+    return digest({
+        "path": record["path"],
+        "category": record["category"],
+        "reason": record["reason"],
+        "sources": record["sources"],
+        "local": {
+            key: local.get(key)
+            for key in (
+                "kind", "executable", "digest", "size", "link_digest", "mode"
+            )
+        },
+        "main": {
+            key: main.get(key)
+            for key in (
+                "kind", "executable", "digest", "size", "link_digest", "mode"
+            )
+        } if main is not None else None,
+        "staged": {
+            key: staged.get(key)
+            for key in (
+                "kind", "mode", "oid", "executable", "digest", "size"
+            )
+        } if staged is not None else None,
+    })
+
+
+def _classify_local_file(repo_path, main_path, rel_path, sources, generated):
+    local = _inspect_relative_entry(repo_path, rel_path)
     main = None
     if local["kind"] == "regular":
         category, reason, main = _classify_regular_local(
-            rel_path, local, main_path, generated
+            rel_path, local, main_path, generated, sources
         )
     elif local["kind"] == "missing":
         tracked = bool(sources.intersection({"conflicted", "staged", "unstaged"}))
@@ -824,6 +964,11 @@ def _classify_local_file(worktree_path, main_path, rel_path, sources, generated)
             "inaccessible-local-file" if local["kind"] == "inaccessible"
             else "%s-not-followed" % local["kind"]
         )
+    staged_category, staged_reason, staged = _classify_staged_local(
+        repo_path, main_path, rel_path, sources
+    )
+    if staged_category is not None and category in SAFE_FILE_CATEGORIES:
+        category, reason = staged_category, staged_reason
     record = {
         "path": rel_path,
         "category": category,
@@ -831,23 +976,18 @@ def _classify_local_file(worktree_path, main_path, rel_path, sources, generated)
         "sources": sorted(sources),
         "fingerprint": None,
     }
+    if staged is not None:
+        record["staged"] = {
+            key: staged.get(key)
+            for key in ("kind", "mode", "executable", "digest", "size")
+            if staged.get(key) is not None
+        }
     comparison = _comparison_summary(local, main)
     if comparison is not None:
         record["comparison"] = comparison
-    record["fingerprint"] = digest({
-        "path": rel_path,
-        "category": category,
-        "reason": reason,
-        "sources": record["sources"],
-        "local": {
-            key: local.get(key)
-            for key in ("kind", "executable", "digest", "size")
-        },
-        "main": {
-            key: main.get(key)
-            for key in ("kind", "executable", "digest", "size")
-        } if main is not None else None,
-    })
+    record["fingerprint"] = _local_file_fingerprint(
+        record, local, main, staged
+    )
     return record
 
 
@@ -3202,13 +3342,6 @@ def _load_fresh_plan(external_loader, repo_path, protected_branches, tracker):
     return fresh, None, None, external
 
 
-def _plan_from_external(repo_path, external, protected_branches):
-    try:
-        return plan_repository(repo_path, external, protected_branches), None
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return None, {"error": str(exc)}
-
-
 def _repo_matches(fresh, planned_repo):
     fresh_repo = fresh.get("repository", {})
     return all(
@@ -3307,14 +3440,13 @@ def _matches_approval(fresh_item, approved, discard, discard_digest):
 
 def _revalidated_force_candidate(context):
     path = context["path"]
-    revalidated, revalidation_error = _plan_from_external(
-        context["repo_path"], context["external"],
-        context["protected_branches"],
+    revalidated, error, details, _external = _load_fresh_plan(
+        context["external_loader"], context["repo_path"],
+        context["protected_branches"], context["tracker"],
     )
-    if revalidated is None:
+    if error:
         return None, _skipped_action(
-            "worktree", "path", path, "evidence-unavailable",
-            revalidation_error,
+            "worktree", "path", path, error, details,
         )
     if not _repo_matches(revalidated, context["planned_repo"]):
         return None, _skipped_action(
@@ -3378,7 +3510,7 @@ def _apply_worktree_candidate(
     planned_repo, executor, tracker, *, discard=False, discard_digest=None,
 ):
     path = _real(approved["path"])
-    fresh, error, details, external = _load_fresh_plan(
+    fresh, error, details, _external = _load_fresh_plan(
         external_loader, repo_path, protected_branches, tracker
     )
     if error:
@@ -3399,7 +3531,7 @@ def _apply_worktree_candidate(
         "executor": executor,
         "tracker": tracker,
         "repo_path": repo_path,
-        "external": external,
+        "external_loader": external_loader,
         "protected_branches": protected_branches,
         "planned_repo": planned_repo,
         "discard": discard,
@@ -3519,10 +3651,18 @@ def apply_plan(plan, *, confirm_plan, confirm_unused, confirm_discard=None,
         ),
         "tracker": _new_freshness_tracker(),
     }
-    selected_worktrees = (
-        {_real(path) for path in only_worktree} if only_worktree else None
-    )
-    selected_branches = set(only_branch) if only_branch else None
+    if only_worktree:
+        selected_worktrees = {_real(path) for path in only_worktree}
+    elif only_branch:
+        selected_worktrees = set()
+    else:
+        selected_worktrees = None
+    if only_branch:
+        selected_branches = set(only_branch)
+    elif only_worktree:
+        selected_branches = set()
+    else:
+        selected_branches = None
     actions = _apply_worktree_entries(
         eligible_worktrees, context, selected_worktrees
     )
@@ -3615,7 +3755,7 @@ EVIDENCE_SCHEMA = {
     "in_use_worktrees": ["absolute paths confirmed in use by an active session/tooling"],
     "in_use_branches": ["branch names in use by an active session/tooling"],
     "generated_artifacts": [
-        "optional exact repository-relative paths of known disposable generated files (no directories or globs)"
+        "optional exact repository-relative paths of untracked or ignored known disposable generated files (no tracked files, directories or globs)"
     ],
     "prune": {
         "worktree_metadata": ["approved safe entries from worktree prune dry-run"],
