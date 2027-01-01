@@ -185,6 +185,36 @@ class SkillRoutingTests(unittest.TestCase):
         self.assertIn("do not duplicate project logic", stack_lower)
         self.assertIn("do not mark work done", stack_lower)
 
+    def test_global_guidance_requires_work_tracking(self):
+        guidance = read("docs/global-agents.md")
+        lower = " ".join(guidance.lower().split())
+        for required in (
+            "register it in the configured work tracker",
+            "before handing work back",
+            "next action and who is responsible",
+            "mark work with the configured done status only after acceptance criteria are satisfied",
+            "configuration discovery, versioned validation and first-use setup",
+            "never hardcode personal names, project identifiers, field mappings",
+            "user-level configuration outside the repository",
+            "issue handover section",
+            "chatgpt-readable record",
+            "closed-not-planned issues are not proof of completion",
+            "issue-only updates",
+            "report partial or failed synchronization explicitly",
+            "never publish private conversation links",
+            "track-work",
+            "field-level reconciliation",
+            "aggregate handover or project-item timestamps",
+            "actionable conflict diagnostics",
+            "re-read and validate current issue content",
+            "fail closed on concurrent human or agent edits",
+            "malformed handover markers",
+            "unchanged reconciliation must remain write-free",
+            "closed-not-planned",
+            "retry failed handover updates",
+        ):
+            self.assertIn(required, lower)
+
     def test_skills_in_install_guidance(self):
         readme = read("README.md")
         for name in ("create-pr", "monitor-pr", "stack-pr", "sonar-scan", "track-work"):
